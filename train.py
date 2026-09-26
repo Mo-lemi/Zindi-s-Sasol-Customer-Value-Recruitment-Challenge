@@ -79,21 +79,20 @@ def rmse(a, b):
 
 
 def fit_predict(train, test, labels, n_iter=None, valid=None):
-    """Fit the three models; returns predictions and best iterations."""
+    """Fit the regression and Opportunity models; returns predictions and best iterations."""
     X, Xt = train[feature_cols(train)], test[feature_cols(train)]
     preds, iters = {}, {}
 
-    def n_est(key, default):
-        return n_iter[key] if n_iter else default
+    def n_est(key):
+        return n_iter[key] if n_iter else REG_PARAMS['n_estimators']
 
     for target in ('CLV_fuel', 'CLV_nonfuel'):
         # Two-part model, since about 30% of targets are exactly zero: P(any spend) x expected value given
         # some spend. Beat a single regressor on all four folds for fuel (4-fold RMSE 0.5978 -> 0.5970).
         y_t, pos = train[target], train[target] > 0
         any_key, pos_key = f'{target}_any', f'{target}_pos'
-        clf = lgb.LGBMClassifier(**dict(REG_PARAMS, objective='binary',
-                                        n_estimators=n_est(any_key, REG_PARAMS['n_estimators'])))
-        reg = lgb.LGBMRegressor(**dict(REG_PARAMS, n_estimators=n_est(pos_key, REG_PARAMS['n_estimators'])))
+        clf = lgb.LGBMClassifier(**dict(REG_PARAMS, objective='binary', n_estimators=n_est(any_key)))
+        reg = lgb.LGBMRegressor(**dict(REG_PARAMS, n_estimators=n_est(pos_key)))
         kw_clf, kw_reg = {}, {}
         if valid is not None:
             Xv, yv = valid[feature_cols(train)], valid[target]
@@ -104,23 +103,31 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
         preds[target] = clf.predict_proba(Xt)[:, 1] * np.clip(reg.predict(Xt), 0, None)
         iters[any_key] = clf.best_iteration_ or clf.n_estimators
         iters[pos_key] = reg.best_iteration_ or reg.n_estimators
-    y = train.Opportunity.map({l: i for i, l in enumerate(labels)})
+    preds['proba'], clf_iters = fit_opportunity(train, test, labels, n_iter, valid)
+    iters.update(clf_iters)
+    preds['Opportunity'] = decide(preds['proba'], labels)
+    return preds, iters
+
+
+def fit_opportunity(train, test, labels, n_iter=None, valid=None):
+    """Average the class probabilities of the CLF_CONFIGS classifiers; returns probabilities and iterations."""
+    X, Xt = train[feature_cols(train)], test[feature_cols(train)]
+    index = {l: i for i, l in enumerate(labels)}
     proba = np.zeros((len(Xt), len(labels)))
+    iters = {}
     for j, clf_params in enumerate(CLF_CONFIGS):
         key = f'Opportunity_{j}'
-        params = dict(clf_params, n_estimators=n_est(key, clf_params['n_estimators']), num_class=len(labels))
+        params = dict(clf_params, n_estimators=n_iter[key] if n_iter else clf_params['n_estimators'],
+                      num_class=len(labels))
         m = lgb.LGBMClassifier(**params)
         kw = {}
         if valid is not None:
-            yv = valid.Opportunity.map({l: i for i, l in enumerate(labels)})
-            kw = dict(eval_set=[(valid[feature_cols(train)], yv)],
+            kw = dict(eval_set=[(valid[feature_cols(train)], valid.Opportunity.map(index))],
                       callbacks=[lgb.early_stopping(200, verbose=False)])
-        m.fit(X, y, **kw)
+        m.fit(X, train.Opportunity.map(index), **kw)
         proba[:, m.classes_] += m.predict_proba(Xt) / len(CLF_CONFIGS)
         iters[key] = m.best_iteration_ or params['n_estimators']
-    preds['proba'] = proba
-    preds['Opportunity'] = decide(proba, labels)
-    return preds, iters
+    return proba, iters
 
 
 def score(truth, pred):
@@ -161,9 +168,10 @@ def main():
         base = {'CLV_fuel': val.fuel_litres_prevq.pipe(np.log1p) / config['normalization']['CLV_fuel'],
                 'CLV_nonfuel': val.nonfuel_prevq.clip(lower=0).pipe(np.log1p) / config['normalization']['CLV_nonfuel'],
                 'Opportunity': np.full(len(val), 'Stable')}
+        t0 = time.time()
         preds, iters = fit_predict(train, val, labels, valid=val)
         iters_seen.append(iters)
-        print(f'[val {vc}] train cutoffs {train_cs[0]}..{train_cs[-1]} ({len(train)} rows)')
+        print(f'[val {vc}] train cutoffs {train_cs[0]}..{train_cs[-1]} ({len(train)} rows, {time.time() - t0:.0f}s)')
         print(f'  baseline (last quarter / Stable): {score(val, base)}')
         print(f'  lightgbm:                         {score(val, preds)}  iters={iters}')
 
@@ -174,7 +182,9 @@ def main():
     test = snapshot(d, config, TEST_CUTOFF, labelled=False)
     ids = pd.read_csv(DATA / 'test.csv', dtype=str).ID
     assert set(ids) == set(test.ID), 'test IDs differ from eligible customers at cutoff'
+    t0 = time.time()
     preds, _ = fit_predict(train, test, labels, n_iter=n_iter)
+    print(f'Final fit on {len(train)} rows in {time.time() - t0:.0f}s')
     sub = pd.DataFrame({'ID': test.ID, 'CLV_fuel': preds['CLV_fuel'],
                         'CLV_nonfuel': preds['CLV_nonfuel'], 'Opportunity': preds['Opportunity']})
     sub = sub.set_index('ID').loc[ids].reset_index()

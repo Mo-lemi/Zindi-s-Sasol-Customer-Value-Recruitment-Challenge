@@ -1,118 +1,175 @@
 # Sasol Customer Value Recruitment Challenge
 
 Solution for the [Zindi Sasol Customer Value Recruitment Challenge](https://zindi.africa/competitions/sasol-customer-value-recruitment-challenge).
-For each eligible loyalty customer at the 2025-12-01 cutoff, it predicts three things for the following three months (Dec 2025 to Feb 2026):
 
-- `CLV_fuel`: fuel litres, submitted as `ln(1+y)/s`
-- `CLV_nonfuel`: non-fuel spend in rands (excluding tax), submitted as `ln(1+y)/s`
-- `Opportunity`: one of 17 behaviour labels (Inactivity, Stable, existing-category growth or new-category adoption)
+## Overview
 
-## Setup
+For every loyalty customer with at least three purchases before 2025-12-01, the solution predicts three things about the next three months (December 2025 to February 2026):
 
-Requires Python 3.13.
+| Target | Meaning | Submitted as |
+|---|---|---|
+| `CLV_fuel` | Fuel volume in litres | `ln(1+y)/s`, with `s` = 2.3528 |
+| `CLV_nonfuel` | Non-fuel spend in rands, excluding tax | `ln(1+y)/s`, with `s` = 2.4201 |
+| `Opportunity` | One of 17 behaviour labels: Inactivity, Stable, growth in an existing category, or adoption of a new one | Label |
+
+Two things make the problem tricky:
+- **No labelled training set is provided.** `train.csv` is raw transactions, so the pipeline has to build its own labelled examples.
+- **`Opportunity` depends on precise rules.** The label follows exact definitions in the organisers' `label_rules.py` (thresholds, excluded categories, tie-breaks), so the solution reuses that code instead of re-implementing it.
+
+Best public leaderboard score: **0.30918** (v5). See [Results](#results).
+
+## Quick start
+
+Tested with Python 3.13.14 on Windows 11 (Intel Core i5-1035G1, 4 cores / 8 threads, 20 GB RAM, no GPU).
 
 ```bash
 pip install -r requirements.txt
 ```
 
-The competition data isn't in this repo because the rules don't allow it to be redistributed.
+The competition data isn't in this repository, because the rules don't allow it to be redistributed.
 Download these files from the competition's Data page into `Data/`:
 
 ```
-Data/train.csv
-Data/test.csv
+Data/train.csv            Data/label_rules.py
+Data/test.csv             Data/label_config.json
 Data/SampleSubmission.csv
-Data/label_rules.py
-Data/label_config.json
 ```
 
-## Run
+Then run:
 
 ```bash
-python train.py              # validate, then write submissions/submission.csv
-python train.py --no-submit  # validation only
+python train.py              # validation report, then submissions/submission.csv
+python train.py --no-submit  # validation report only
+python tune_biases.py        # re-derive the Opportunity class biases (optional)
 ```
 
-The first run builds the feature snapshots in about 1.5 minutes and caches them in `cache/`.
-Delete `cache/` after changing `features.py`.
-All models use a fixed seed (`SEED = 42`), so re-runs give identical output.
+| Script | What it does | Run time (clean run) |
+|---|---|---|
+| `train.py` | Builds the 16 training snapshots and the test snapshot, reports two validation folds, refits on everything and writes the submission | ~12 min: snapshots 1.5, validation folds 7.5, final fit 2.5 |
+| `tune_biases.py` | Trains the classifiers on four validation folds and tunes the class biases used in `train.py` | ~12 min |
 
-## Approach
+Runs are fully reproducible. Every model uses `random_state=42`, and a clean rebuild reproduces the submitted v5 file exactly.
 
-**Training data from rolling snapshots.** `train.csv` holds only raw transactions, so the pipeline builds its own labelled examples.
-For every month start from 2024-06-01 to 2025-09-01 (16 cutoffs), the organisers' `label_rules.raw_labels` gives the exact targets for the three months after the cutoff.
-`features.build_features` computes customer features using only transactions before that cutoff.
-The result is about 68k training rows with no leakage from the future, built the same way as the test cutoff.
+## Pipeline
 
-**Features** (`features.py`, about 160 per customer):
-- activity: basket counts, recency, tenure, gaps between visits, recency relative to the usual gap
-- fuel litres and non-fuel spend over the exact previous calendar quarter, over 30/60/180/365-day windows and all-time, plus six monthly lags and trend terms
-- fuel basket size and recency, and non-fuel basket recency
-- store count and top-store share, returns, and category breadth
-- for each category in scope: qualifying basket count, previous-quarter spend, all-time spend and days since the last purchase. These drive the growth and adoption labels.
-- quarter-over-quarter context: fuel rands and non-fuel spend in the quarter before last, and the previous quarter compared with the customer's 12-month average (growth labels compare quarter to quarter)
-- regularity: weeks active out of the last 13, variability of weekly litres, median gap between fuel purchases
-- same season last year: activity in the outcome window shifted back 12 months, and in the quarter before it. These are left missing when the release doesn't cover the window, which is the case for cutoffs before 2025-04-01 and 2025-07-01 respectively.
-- the growth rule as features: for each category, the customer's average quarterly spend over the last 12 months minus last quarter's spend, which estimates the increase if spending returns to normal. Each category is flagged if that increase would pass the R20 and 25% thresholds. These are summarised by label group (Fuel, Beverages, Food & beverage, Other) as the largest increase, the number of qualifying categories and the group that would win. Each category also gets spend for the quarter before last and for the last 12 months.
-- the cutoff month, for seasonality
+```mermaid
+flowchart LR
+    A[train.csv<br/>467,880 line items] --> B[label_rules.load_transactions<br/>exact decimal parsing]
+    B --> C[features.add_columns<br/>fuel / in-scope / qualifying flags]
+    C --> D{For each cutoff}
+    D -->|16 monthly cutoffs<br/>2024-06-01 .. 2025-09-01| E[label_rules.raw_labels<br/>targets for the next 3 months]
+    D -->|every cutoff incl. 2025-12-01| F[features.build_features<br/>257 features from data<br/>before the cutoff only]
+    E --> G[(cache/snap_*.pkl)]
+    F --> G
+    G --> H[Two-part regressors<br/>CLV_fuel, CLV_nonfuel]
+    G --> I[Two averaged classifiers<br/>+ class biases<br/>Opportunity]
+    H --> J[submissions/submission.csv]
+    I --> J
+```
 
-**Models.** LightGBM throughout.
-Each regression target uses a two-part model, because about 30% of customers have a target of exactly zero: a binary classifier for P(any spend) multiplied by a regressor trained only on customers who spent, clipped at 0.
-`Opportunity` uses two 17-class classifiers, one of them more strongly regularised, whose probabilities are averaged (`CLF_CONFIGS`).
-The class chosen is the argmax of the log-probabilities plus a bias for each class (`CLASS_BIAS` in `train.py`).
-Weighted F1 rewards predicting the smaller growth and adoption classes more often than plain argmax does.
+**Outputs:**
+- `cache/snap_<cutoff>.pkl`: one feature table per cutoff, with targets for the labelled ones. It's rebuilt automatically when missing. Delete `cache/` after changing `features.py`.
+- `submissions/submission.csv`: the submission, one row per ID in `test.csv`, in the same order.
 
-**Validation.** There are two time-based folds, with validation cutoffs 2025-08-01 and 2025-09-01.
-Each fold trains only on snapshots whose outcome window ends by the validation cutoff.
-The final model is refit on all 16 snapshots using the average best iteration from the folds plus 10%.
+## Data processing
 
-## Scoring
+- **Loading.** `label_rules.load_transactions` reads every column as a string and parses `Quantity` and `TotalExclAmount` exactly, as integers scaled by 10⁶. That keeps the features' amounts consistent with the organisers' targets. Nothing is edited by hand; all processing is in code.
+- **Flags** (`features.add_columns`):
+  - `is_fuel`: Level-2 category `Fuel` and line type `Sale_Fuel`, as in the fuel target.
+  - `in_scope`: an included category and not an adjustment item.
+  - `nonfuel`: in scope and not fuel.
+  - `qualifying`: positive quantity and amount.
+- **Snapshots.**
+  - **Training cutoffs:** 16, one on the first of every month from 2024-06-01 to 2025-09-01.
+  - **Targets:** for each cutoff, `label_rules.raw_labels` computes the targets for the following three months, and `label_rules.transform` normalises them.
+  - **Features:** `features.build_features` uses only transactions strictly before the cutoff, so there's no leakage from the future.
+  - **Test snapshot:** the 2025-12-01 cutoff is built the same way, but without targets.
+  - **Size:** 68,467 training rows and 5,488 test rows.
+- **Eligibility.** Customers are selected with the organisers' `eligible_ids`: at least three baskets before the cutoff. At 2025-12-01 this gives exactly the 5,488 IDs in `test.csv`, which `train.py` asserts.
 
-The leaderboard normalises each RMSE by the starter notebook's RMSE (`x_max`) before weighting:
+## Features
+
+There are 257 features per customer and cutoff, in `features.py`:
+
+| Group | Examples | Why |
+|---|---|---|
+| Activity | basket counts over 30/90/180 days, recency, tenure, mean and spread of gaps between visits, recency ÷ usual gap | Inactivity is mostly about whether the customer comes back |
+| Fuel and non-fuel volume | litres and spend in the exact previous calendar quarter, over 30/60/180/365 days and all-time, six monthly lags, trends | The regression targets are the next quarter's totals |
+| Quarter over quarter | fuel rands and non-fuel spend in the quarter before last; the previous quarter against the customer's 12-month average | Growth labels compare the next quarter with the previous one |
+| Regularity | weeks active out of the last 13, variability of weekly litres, median gap between fill-ups | Regular commuters are predictable; occasional buyers aren't |
+| Same season last year | activity in the outcome window shifted back 12 months, and in the quarter before it (missing where the data doesn't reach) | Seasonality for the December–February test window |
+| Per category (all 24 in scope) | qualifying baskets, previous-quarter spend, spend for the quarter before last, 12-month and all-time spend, days since last purchase | Growth and adoption are decided category by category |
+| Growth rule | for each category, average quarterly spend minus last quarter's spend, and whether that would pass the R20 and 25% thresholds; summarised by label group (Fuel, Beverages, Food & beverage, Other) | Encodes the label's "largest qualifying increase wins" logic, which trees find hard to learn from raw columns |
+| Store and breadth | number of stores, share of visits at the main store, returns, categories bought | Engagement with the convenience store |
+
+## Models
+
+All models are LightGBM with `random_state=42`. Hyperparameters are in `train.py` (`REG_PARAMS`, `CLF_CONFIGS`).
+
+- **Regression (`CLV_fuel`, `CLV_nonfuel`): a two-part model.** About 30% of customers buy nothing in the outcome window, so their target is exactly zero. A binary classifier estimates P(any spend), and a regressor trained only on customers who did spend estimates the normalised amount. The prediction is the product of the two, which is the expected value that minimises RMSE.
+- **Classification (`Opportunity`).** Two 17-class classifiers are averaged: the base settings, and a more regularised version with a lower learning rate, larger leaves and more feature subsampling.
+- **Choosing the label.** The label is `argmax(log p + bias)`, with one bias per large class and a shared bias for all adoption classes (`CLASS_BIAS`, `ADOPTION_BIAS`). Weighted F1 rewards predicting the smaller classes more often than plain argmax does. The biases move predictions away from Stable and Inactivity and towards the smaller growth and adoption classes. `tune_biases.py` derives them by coordinate ascent on validation probabilities. The competition scores submitted labels with F1, not probabilities, so this is the decision rule for that metric. It isn't the probability thresholding that Zindi rule 4.10 forbids.
+- **Iterations.** Validation uses early stopping. The final refit on all 16 snapshots uses the mean best iteration from the validation folds plus 10%.
+
+## Validation and scoring
+
+**Leaderboard score.** Zindi normalises each RMSE by the starter notebook's RMSE (`x_max`) before weighting:
 
 ```
 score = 0.3·(1 − RMSE_fuel/0.740) + 0.3·(1 − RMSE_nonfuel/0.816) + 0.4·weighted_F1
 ```
 
-The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 34991) and reproduce the public score to 9 decimal places.
-`train.py` reports this score for each validation fold.
-A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
+The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 34991) and reproduce the public score to 9 decimal places. A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
+
+**Time-based folds.** A validation fold at cutoff *c* trains only on snapshots whose outcome window ends by *c*, just as the real test cutoff can only learn from the past. Two setups use this:
+- **`train.py`** reports folds 2025-08-01 and 2025-09-01. Its F1 is optimistic, because the class biases were tuned on these folds.
+- **All experiment decisions** used four folds (2025-06-01 to 2025-09-01), and class-bias gains were measured by tuning on three folds and scoring the fourth. Local gains measured this way have matched public-leaderboard gains closely.
 
 ## Results
 
-| | Score | RMSE fuel | RMSE non-fuel | Weighted F1 |
-|---|---|---|---|---|
-| Baseline: repeat last quarter, predict "Stable" (2025-09-01 cutoff) | 0.024 | 0.691 | 0.930 | 0.113 |
-| v1 validation, 2025-09-01 cutoff | 0.2841 | 0.602 | 0.749 | 0.509 |
-| v1 public leaderboard | 0.29996 | 0.593 | 0.727 | 0.519 |
-| v2 validation, 2025-09-01 cutoff | 0.2858 | 0.596 | 0.746 | 0.505 |
-| v2 public leaderboard | 0.29969 | 0.590 | 0.727 | 0.516 |
-| v3 public leaderboard | 0.30476 | 0.590 | 0.727 | 0.528 |
-| v4 public leaderboard | 0.30840 | 0.589 | 0.727 | 0.537 |
-| v5 public leaderboard | 0.30918 | 0.5887 | 0.7258 | 0.537 |
+| Version | Public score | RMSE fuel | RMSE non-fuel | Weighted F1 | Change |
+|---|---|---|---|---|---|
+| Baseline | 0.024 | 0.691 | 0.930 | 0.113 | Repeat last quarter, predict "Stable" (validation, 2025-09-01) |
+| v1 | 0.29996 | 0.593 | 0.727 | 0.519 | Snapshot pipeline, LightGBM |
+| v2 | 0.29969 | 0.590 | 0.727 | 0.516 | Quarter-over-quarter, regularity and same-season features; regularised regressor |
+| v3 | 0.30476 | 0.590 | 0.727 | 0.528 | Class biases for the `Opportunity` decision |
+| v4 | 0.30840 | 0.589 | 0.727 | 0.537 | Growth-rule features; two averaged classifiers |
+| v5 | **0.30918** | 0.5887 | 0.7258 | 0.537 | Two-part regression |
 
-- **v2** added the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`). Fuel RMSE went down; the F1 change was within noise.
-- **v3** changed only how the `Opportunity` label is chosen: it added the class biases. The biases were tuned on three of the four 2025-06..09 folds and scored on the fourth, rotating through all four. Weighted F1 rose on every fold, from 0.498 to 0.508 on average. On the public leaderboard, F1 rose from 0.516 to 0.528.
+Private leaderboard: to be added after the competition closes.
 
-- **v4** added the growth-rule features, averaged the two classifiers and re-tuned the biases. Scored the same held-out way as v3, F1 rose from 0.508 to 0.513, with regression unchanged. On the public leaderboard, F1 rose from 0.528 to 0.537.
+**Measured on the four validation folds:**
+- **v3:** tuning on three folds and scoring the fourth raised F1 from 0.498 to 0.508, and F1 rose on every fold.
+- **v4:** F1 went from 0.508 to 0.513.
+- **v5:** fuel RMSE went from 0.5978 to 0.5970, better on every fold, and non-fuel from 0.7398 to 0.7390.
 
-- **v5** replaced each single regressor with the two-part model. Over 4 folds, RMSE went from 0.5978 to 0.5970 for fuel (better on every fold) and from 0.7398 to 0.7390 for non-fuel. The `Opportunity` labels are identical to v4.
+**Tried without a reliable gain:**
+- **Training data:** recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs.
+- **Label choice:** matching the predicted class mix to the latest labelled quarter.
+- **Rare-class weighting during training:** F1 0.506. It overlaps with the class biases.
+- **Model variants:** averaging 3 seeds (0.512), an extra-trees GBDT or a LightGBM random forest in the ensemble (0.511 at best), deeper or shallower trees (0.512 at best).
+- **Feature selection:** keeping the top 150 or top 100 features (0.509 and 0.510).
+- **Lapse-history features:** such as the longest past gap and past return rate (0.507). They predict inactivity well on their own, but recency and gap features already carry that signal.
+- **Adoption features:** categories tried recently, and how widely each category sells at the customer's main store (0.508).
 
-The validation scores `train.py` prints from v3 onwards are optimistic, because the biases were tuned on those same folds.
+## Reproducibility and error handling
 
-These gave no reliable improvement:
-- recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs
-- matching the predicted class mix to the latest labelled quarter
-- extra weight on rare classes during training (F1 0.506, because it overlaps with the biases)
-- averaging 3 seeds per classifier (F1 0.5121 vs 0.5127)
-- adding an extra-trees GBDT or a LightGBM random forest to the ensemble (F1 0.511 at best)
-- lapse-history features, such as the longest past gap and past return rate. They predict inactivity well on their own, but made F1 worse on all four folds (0.507), probably because recency and gap features already carry the signal.
-- 3-seed averaging for the regressors
+- **Seeds and repeat runs.** Seeds are fixed, and a clean rebuild with `cache/` deleted reproduces the submitted v5 file exactly.
+- **Fail-fast checks.** The organisers' `label_rules.py` raises an error on amounts with more than six decimals, on unmapped categories and on negative customer targets. `train.py` asserts that the eligible customers at the test cutoff are exactly the `test.csv` IDs.
+- **Progress output.** `train.py` prints snapshot build time, per-fold validation scores and timings, the best iteration counts and the final fit time.
+
+## Maintenance and retraining
+
+- **Monthly refresh.** When a new month of transactions arrives, add the newest fully observed cutoff to `TRAIN_CUTOFFS` and rerun `train.py`. Snapshots are cached, so only new cutoffs are built.
+- **Re-tune the biases.** Rerun `tune_biases.py` when the features, models or class mix change, then copy its output into `train.py`.
+- **Watch the class mix.** Among eligible customers, the Inactivity share rose from 7% to 27% over the training period as the population aged. A shift that large changes the best biases, so compare the predicted class mix with each new labelled quarter.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `features.py` | Customer-level feature engineering at a cutoff |
-| `train.py` | Snapshot generation, validation, final fit and submission |
-| `requirements.txt` | Pinned dependencies |
+| `features.py` | Customer-level features at a cutoff (`add_columns`, `build_features`) |
+| `train.py` | Snapshots, validation, final fit and submission; model settings and class biases |
+| `tune_biases.py` | Re-derives the class biases on four validation folds |
+| `requirements.txt` | Pinned package versions |
+| `Data/` (not committed) | Competition files from Zindi |
