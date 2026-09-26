@@ -56,7 +56,9 @@ The result is about 68k training rows with no leakage from the future, built the
 - the growth rule as features: for each category, the customer's average quarterly spend over the last 12 months minus last quarter's spend, which estimates the increase if spending returns to normal. Each category is flagged if that increase would pass the R20 and 25% thresholds. These are summarised by label group (Fuel, Beverages, Food & beverage, Other) as the largest increase, the number of qualifying categories and the group that would win. Each category also gets spend for the quarter before last and for the last 12 months.
 - the cutoff month, for seasonality
 
-**Models.** LightGBM throughout: one regression each for the normalised `CLV_fuel` and `CLV_nonfuel` targets (predictions clipped at 0), and two 17-class classifiers for `Opportunity`, one of them more strongly regularised, whose probabilities are averaged (`CLF_CONFIGS`).
+**Models.** LightGBM throughout.
+Each regression target uses a two-part model, because about 30% of customers have a target of exactly zero: a binary classifier for P(any spend) multiplied by a regressor trained only on customers who spent, clipped at 0.
+`Opportunity` uses two 17-class classifiers, one of them more strongly regularised, whose probabilities are averaged (`CLF_CONFIGS`).
 The class chosen is the argmax of the log-probabilities plus a bias for each class (`CLASS_BIAS` in `train.py`).
 Weighted F1 rewards predicting the smaller growth and adoption classes more often than plain argmax does.
 
@@ -87,15 +89,25 @@ A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
 | v2 public leaderboard | 0.29969 | 0.590 | 0.727 | 0.516 |
 | v3 public leaderboard | 0.30476 | 0.590 | 0.727 | 0.528 |
 | v4 public leaderboard | 0.30840 | 0.589 | 0.727 | 0.537 |
+| v5 public leaderboard | 0.30918 | 0.5887 | 0.7258 | 0.537 |
 
 - **v2** added the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`). Fuel RMSE went down; the F1 change was within noise.
 - **v3** changed only how the `Opportunity` label is chosen: it added the class biases. The biases were tuned on three of the four 2025-06..09 folds and scored on the fourth, rotating through all four. Weighted F1 rose on every fold, from 0.498 to 0.508 on average. On the public leaderboard, F1 rose from 0.516 to 0.528.
 
 - **v4** added the growth-rule features, averaged the two classifiers and re-tuned the biases. Scored the same held-out way as v3, F1 rose from 0.508 to 0.513, with regression unchanged. On the public leaderboard, F1 rose from 0.528 to 0.537.
 
+- **v5** replaced each single regressor with the two-part model. Over 4 folds, RMSE went from 0.5978 to 0.5970 for fuel (better on every fold) and from 0.7398 to 0.7390 for non-fuel. The `Opportunity` labels are identical to v4.
+
 The validation scores `train.py` prints from v3 onwards are optimistic, because the biases were tuned on those same folds.
 
-These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, a regularised classifier on its own, matching the predicted class mix to the latest labelled quarter, and extra weight on rare classes during training (F1 0.506, because it overlaps with the biases).
+These gave no reliable improvement:
+- recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs
+- matching the predicted class mix to the latest labelled quarter
+- extra weight on rare classes during training (F1 0.506, because it overlaps with the biases)
+- averaging 3 seeds per classifier (F1 0.5121 vs 0.5127)
+- adding an extra-trees GBDT or a LightGBM random forest to the ensemble (F1 0.511 at best)
+- lapse-history features, such as the longest past gap and past return rate. They predict inactivity well on their own, but made F1 worse on all four folds (0.507), probably because recency and gap features already carry the signal.
+- 3-seed averaging for the regressors
 
 ## Files
 
