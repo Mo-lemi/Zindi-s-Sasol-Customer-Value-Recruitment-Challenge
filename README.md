@@ -50,6 +50,9 @@ The result is about 68k training rows with no leakage from the future, built the
 - fuel basket size and recency, and non-fuel basket recency
 - store count and top-store share, returns, and category breadth
 - for each category in scope: qualifying basket count, previous-quarter spend, all-time spend and days since the last purchase. These drive the growth and adoption labels.
+- quarter-over-quarter context: fuel rands and non-fuel spend in the quarter before last, and the previous quarter compared with the customer's 12-month average (growth labels compare quarter to quarter)
+- regularity: weeks active out of the last 13, variability of weekly litres, median gap between fuel purchases
+- same season last year: activity in the outcome window shifted back 12 months, and in the quarter before it. These are left missing when the release doesn't cover the window, which is the case for cutoffs before 2025-04-01 and 2025-07-01 respectively.
 - the cutoff month, for seasonality
 
 **Models.** Three LightGBM models: regressions on the normalised `CLV_fuel` and `CLV_nonfuel` targets (predictions clipped at 0), and a 17-class classifier for `Opportunity`.
@@ -58,15 +61,31 @@ The result is about 68k training rows with no leakage from the future, built the
 Each fold trains only on snapshots whose outcome window ends by the validation cutoff.
 The final model is refit on all 16 snapshots using the average best iteration from the folds plus 10%.
 
+## Scoring
+
+The leaderboard normalises each RMSE by the starter notebook's RMSE (`x_max`) before weighting:
+
+```
+score = 0.3·(1 − RMSE_fuel/0.740) + 0.3·(1 − RMSE_nonfuel/0.816) + 0.4·weighted_F1
+```
+
+The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 34991) and reproduce the public score to 9 decimal places.
+`train.py` reports this score for each validation fold.
+A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
+
 ## Results
 
-| | RMSE fuel | RMSE non-fuel | Weighted F1 |
-|---|---|---|---|
-| Baseline: repeat last quarter, predict "Stable" | 0.691 | 0.930 | 0.113 |
-| Validation, 2025-09-01 cutoff | 0.602 | 0.749 | 0.509 |
-| Public leaderboard (v1) | 0.593 | 0.727 | 0.519 |
+| | Score | RMSE fuel | RMSE non-fuel | Weighted F1 |
+|---|---|---|---|---|
+| Baseline: repeat last quarter, predict "Stable" (2025-09-01 cutoff) | 0.024 | 0.691 | 0.930 | 0.113 |
+| v1 validation, 2025-09-01 cutoff | 0.2841 | 0.602 | 0.749 | 0.509 |
+| v1 public leaderboard | 0.29996 | 0.593 | 0.727 | 0.519 |
+| v2 validation, 2025-08-01 cutoff | 0.2830 | 0.605 | 0.736 | 0.497 |
+| v2 validation, 2025-09-01 cutoff | 0.2858 | 0.596 | 0.746 | 0.505 |
 
-Public leaderboard score for v1: 0.29996.
+Changes in v2: the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`).
+
+These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, and per-class probability scaling for the classifier.
 
 ## Files
 

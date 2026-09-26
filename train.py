@@ -26,9 +26,10 @@ TEST_CUTOFF = '2025-12-01'
 TRAIN_CUTOFFS = [str(d.date()) for d in pd.date_range('2024-06-01', '2025-09-01', freq='MS')]
 VAL_CUTOFFS = ['2025-08-01', '2025-09-01']
 CACHE = ROOT / 'cache'
+X_MAX_FUEL, X_MAX_NONFUEL = 0.740, 0.816
 
-REG_PARAMS = dict(objective='regression', learning_rate=0.03, num_leaves=31, min_child_samples=40,
-                  subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=1.0,
+REG_PARAMS = dict(objective='regression', learning_rate=0.02, num_leaves=31, min_child_samples=500,
+                  subsample=0.8, subsample_freq=1, colsample_bytree=0.3, reg_lambda=1.0,
                   n_estimators=3000, random_state=SEED, verbose=-1)
 CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min_child_samples=30,
                   subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=1.0,
@@ -98,7 +99,17 @@ def score(truth, pred):
     r_f = rmse(truth.CLV_fuel, pred['CLV_fuel'])
     r_n = rmse(truth.CLV_nonfuel, pred['CLV_nonfuel'])
     f1 = f1_score(truth.Opportunity, pred['Opportunity'], average='weighted')
-    return dict(rmse_fuel=round(r_f, 4), rmse_nonfuel=round(r_n, 4), f1=round(f1, 4))
+    return dict(score=round(leaderboard_score(r_f, r_n, f1), 4),
+                rmse_fuel=round(r_f, 4), rmse_nonfuel=round(r_n, 4), f1=round(f1, 4))
+
+
+def leaderboard_score(rmse_fuel, rmse_nonfuel, f1):
+    """Zindi multi-metric score: RMSEs normalised by the starter notebook's RMSE (x_max).
+
+    The x_max values were inferred from leaderboard sub-scores (Zindi discussion 34991)
+    and reproduce the public score to 9 decimal places.
+    """
+    return 0.3 * (1 - rmse_fuel / X_MAX_FUEL) + 0.3 * (1 - rmse_nonfuel / X_MAX_NONFUEL) + 0.4 * f1
 
 
 def main():

@@ -66,11 +66,62 @@ def build_features(d, cutoff, ids, config):
     nb = nf[nf.qualifying].groupby('TransactionId').agg(ID=('ID', 'first'), age=('age', 'min'))
     f['nonfuel_baskets_90d'] = nb[nb.age < 90].groupby('ID').size()
     f['nonfuel_recency_days'] = nb.groupby('ID').age.min()
-    for m in range(6):  # monthly lags of fuel volume / nonfuel spend
+    for m in range(6):  # monthly lags of fuel volume / fuel rands / nonfuel spend
         lo, hi = t - pd.DateOffset(months=m + 1), t - pd.DateOffset(months=m)
         sel = (h._time >= lo) & (h._time < hi)
         f[f'fuel_m{m + 1}'] = h[sel & h.is_fuel].groupby('ID').qty.sum()
+        f[f'fuel_amt_m{m + 1}'] = h[sel & h.is_fuel].groupby('ID').amt.sum()
         f[f'nonfuel_m{m + 1}'] = h[sel & h.nonfuel].groupby('ID').amt.sum()
+        f[f'active_m{m + 1}'] = h[sel].groupby('ID').TransactionId.nunique()
+
+    # Previous quarter against the customer's longer-run level (labels compare quarter to quarter)
+    q2 = (h._time >= t - pd.DateOffset(months=6)) & ~in_prev
+    fuel_amt = h[h.is_fuel].groupby('ID').amt
+    f['fuel_amt_q2'] = h[q2 & h.is_fuel].groupby('ID').amt.sum()
+    f['fuel_litres_q2'] = h[q2 & h.is_fuel].groupby('ID').qty.sum()
+    f['nonfuel_q2'] = h[q2 & h.nonfuel].groupby('ID').amt.sum()
+    quarters = (f.tenure_days.clip(upper=365) / 91.3).clip(lower=1)
+    f['fuel_amt_per_q'] = h[h.is_fuel & (h.age < 365)].groupby('ID').amt.sum() / quarters
+    f['nonfuel_per_q'] = f.nonfuel_365d / quarters
+    f['fuel_amt_prevq_vs_q2'] = f.fuel_amt_prevq.fillna(0) - f.fuel_amt_q2.fillna(0)
+    f['fuel_amt_prevq_vs_avg'] = f.fuel_amt_prevq.fillna(0) - f.fuel_amt_per_q.fillna(0)
+    f['fuel_amt_ratio_avg'] = (f.fuel_amt_prevq.fillna(0) + 50) / (f.fuel_amt_per_q.fillna(0) + 50)
+    f['nonfuel_prevq_vs_avg'] = f.nonfuel_prevq.fillna(0) - f.nonfuel_per_q.fillna(0)
+    f['fuel_price_prevq'] = f.fuel_amt_prevq / f.fuel_litres_prevq.replace(0, np.nan)
+    f['fuel_amt_max_basket'] = fuel_amt.max()
+    f['fuel_baskets_prevq'] = fb[fb.age < (t - prev_start).days].groupby('ID').size()
+    f['months_active_6'] = sum(f[f'active_m{m + 1}'].fillna(0).gt(0) for m in range(6))
+
+    # Regularity: weekly rhythm over the last 13 weeks and typical gap between fill-ups
+    recent13 = fuel[fuel.age < 91]
+    weekly = recent13.groupby(['ID', (recent13.age // 7).astype(int)]).qty.sum().unstack(fill_value=0)
+    weekly = weekly.reindex(columns=range(13), fill_value=0)
+    f['weeks_active_13'] = weekly.gt(0).sum(axis=1)
+    f['weekly_litres_cv'] = weekly.std(axis=1) / weekly.mean(axis=1).replace(0, np.nan)
+    fuel_gaps = fb.sort_values('age').groupby('ID').age.diff()
+    f['fuel_gap_median'] = fuel_gaps.groupby(fb.ID).median()
+    f['fuel_recency_over_gap'] = f.fuel_recency_days / f.fuel_gap_median.clip(lower=0.5)
+
+    # Same season last year: the outcome window shifted back 12 months, and the quarter before it.
+    # Left missing when the release does not cover the window, so the model can tell "no data" from "no spend".
+    data_start = d._time.min()
+    for name, lo_m, hi_m in [('ly', 12, 9), ('ly_prev', 15, 12)]:
+        lo, hi = t - pd.DateOffset(months=lo_m), t - pd.DateOffset(months=hi_m)
+        if lo < data_start:
+            continue
+        sel = (h._time >= lo) & (h._time < hi)
+        f[f'fuel_litres_{name}'] = h[sel & h.is_fuel].groupby('ID').qty.sum().reindex(f.index, fill_value=0)
+        f[f'fuel_amt_{name}'] = h[sel & h.is_fuel].groupby('ID').amt.sum().reindex(f.index, fill_value=0)
+        f[f'nonfuel_{name}'] = h[sel & h.nonfuel].groupby('ID').amt.sum().reindex(f.index, fill_value=0)
+        f[f'baskets_{name}'] = h[sel].groupby('ID').TransactionId.nunique().reindex(f.index, fill_value=0)
+    for c in ('fuel_litres', 'fuel_amt', 'nonfuel', 'baskets'):
+        if f'{c}_ly' not in f:
+            f[f'{c}_ly'] = np.nan
+        if f'{c}_ly_prev' not in f:
+            f[f'{c}_ly_prev'] = np.nan
+    f['fuel_litres_ly_growth'] = f.fuel_litres_ly - f.fuel_litres_ly_prev
+    f['fuel_amt_ly_growth'] = f.fuel_amt_ly - f.fuel_amt_ly_prev
+    f['nonfuel_ly_growth'] = f.nonfuel_ly - f.nonfuel_ly_prev
 
     # Store behaviour
     f['n_stores'] = h.groupby('ID').LocationId.nunique()
@@ -94,7 +145,9 @@ def build_features(d, cutoff, ids, config):
             per_cat[f'cat_{name}_{key}'] = table[c] if c in table else np.nan
     f = pd.concat([f, pd.DataFrame(per_cat, index=f.index)], axis=1)
 
-    count_cols = [c for c in f.columns if not c.endswith(('recency_days', '_gap_days', 'recency_over_gap'))
-                  and not c.startswith(('cat_recency_', 'litres_per', 'top_store'))]
+    count_cols = [c for c in f.columns if not c.endswith(('recency_days', '_gap_days', 'recency_over_gap',
+                                                          '_ly', '_ly_prev', '_ly_growth'))
+                  and not c.startswith(('cat_recency_', 'litres_per', 'top_store', 'fuel_price',
+                                        'weekly_litres_cv', 'fuel_gap_median'))]
     f[count_cols] = f[count_cols].fillna(0)
     return f.assign(cutoff_month=t.month).astype('float64').copy()
