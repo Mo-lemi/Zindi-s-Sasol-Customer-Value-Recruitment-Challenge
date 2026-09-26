@@ -1,0 +1,8 @@
+cache/
+submissions/
+__pycache__/
+Data/train.csv
+Data/test.csv
+Data/SampleSubmission.csv
+Data/
+screenshots/

@@ -1,0 +1,150 @@
+"""Snapshot training pipeline for the Sasol Customer Value challenge.
+
+Builds labelled monthly snapshots with the organisers' label_rules.py, validates on
+held-out cutoffs, then refits on every snapshot and predicts the 2025-12-01 cutoff.
+Usage: python train.py [--no-submit]
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from sklearn.metrics import f1_score
+
+ROOT = Path(__file__).parent
+DATA = ROOT / 'Data'
+sys.path.insert(0, str(DATA))
+import label_rules  # noqa: E402
+from features import add_columns, build_features  # noqa: E402
+
+SEED = 42
+TEST_CUTOFF = '2025-12-01'
+TRAIN_CUTOFFS = [str(d.date()) for d in pd.date_range('2024-06-01', '2025-09-01', freq='MS')]
+VAL_CUTOFFS = ['2025-08-01', '2025-09-01']
+CACHE = ROOT / 'cache'
+
+REG_PARAMS = dict(objective='regression', learning_rate=0.03, num_leaves=31, min_child_samples=40,
+                  subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=1.0,
+                  n_estimators=3000, random_state=SEED, verbose=-1)
+CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min_child_samples=30,
+                  subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=1.0,
+                  n_estimators=3000, random_state=SEED, verbose=-1)
+
+
+def snapshot(d, config, cutoff, labelled=True):
+    path = CACHE / f'snap_{cutoff}.pkl'
+    if path.exists():
+        return pd.read_pickle(path)
+    if labelled:
+        raw = label_rules.raw_labels(d, cutoff, config)
+        ids = raw.ID.to_numpy()
+    else:
+        ids = label_rules.eligible_ids(d, cutoff, config['minimum_historical_transactions'])
+    snap = build_features(d, cutoff, ids, config).reset_index()
+    snap['cutoff'] = cutoff
+    if labelled:
+        z = label_rules.transform(raw, config)
+        snap = snap.merge(z, on='ID')
+    CACHE.mkdir(exist_ok=True)
+    snap.to_pickle(path)
+    return snap
+
+
+def feature_cols(df):
+    return [c for c in df.columns if c not in ('ID', 'cutoff', 'CLV_fuel', 'CLV_nonfuel', 'Opportunity')]
+
+
+def rmse(a, b):
+    return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
+
+
+def fit_predict(train, test, labels, n_iter=None, valid=None):
+    """Fit the three models; returns predictions and best iterations."""
+    X, Xt = train[feature_cols(train)], test[feature_cols(train)]
+    preds, iters = {}, {}
+    for target in ('CLV_fuel', 'CLV_nonfuel'):
+        params = dict(REG_PARAMS, n_estimators=n_iter[target] if n_iter else REG_PARAMS['n_estimators'])
+        m = lgb.LGBMRegressor(**params)
+        kw = {}
+        if valid is not None:
+            kw = dict(eval_set=[(valid[feature_cols(train)], valid[target])],
+                      callbacks=[lgb.early_stopping(200, verbose=False)])
+        m.fit(X, train[target], **kw)
+        preds[target] = np.clip(m.predict(Xt), 0, None)
+        iters[target] = m.best_iteration_ or params['n_estimators']
+    y = train.Opportunity.map({l: i for i, l in enumerate(labels)})
+    params = dict(CLF_PARAMS, n_estimators=n_iter['Opportunity'] if n_iter else CLF_PARAMS['n_estimators'],
+                  num_class=len(labels))
+    m = lgb.LGBMClassifier(**params)
+    kw = {}
+    if valid is not None:
+        yv = valid.Opportunity.map({l: i for i, l in enumerate(labels)})
+        kw = dict(eval_set=[(valid[feature_cols(train)], yv)],
+                  callbacks=[lgb.early_stopping(200, verbose=False)])
+    m.fit(X, y, **kw)
+    proba = np.zeros((len(Xt), len(labels)))
+    proba[:, m.classes_] = m.predict_proba(Xt)
+    preds['proba'] = proba
+    preds['Opportunity'] = np.array(labels)[proba.argmax(1)]
+    iters['Opportunity'] = m.best_iteration_ or params['n_estimators']
+    return preds, iters
+
+
+def score(truth, pred):
+    r_f = rmse(truth.CLV_fuel, pred['CLV_fuel'])
+    r_n = rmse(truth.CLV_nonfuel, pred['CLV_nonfuel'])
+    f1 = f1_score(truth.Opportunity, pred['Opportunity'], average='weighted')
+    return dict(rmse_fuel=round(r_f, 4), rmse_nonfuel=round(r_n, 4), f1=round(f1, 4))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--no-submit', action='store_true')
+    args = ap.parse_args()
+    config = json.loads((DATA / 'label_config.json').read_text())
+    labels = config['opportunity_labels']
+
+    t0 = time.time()
+    d = add_columns(label_rules.load_transactions(DATA / 'train.csv'), config)
+    snaps = {c: snapshot(d, config, c) for c in TRAIN_CUTOFFS}
+    print(f'Built {len(snaps)} snapshots, {sum(map(len, snaps.values()))} rows in {time.time() - t0:.0f}s')
+
+    iters_seen = []
+    for vc in VAL_CUTOFFS:
+        vt = pd.Timestamp(vc)
+        train_cs = [c for c in TRAIN_CUTOFFS if pd.Timestamp(c) + pd.DateOffset(months=3) <= vt]
+        train = pd.concat([snaps[c] for c in train_cs], ignore_index=True)
+        val = snaps[vc]
+        base = {'CLV_fuel': val.fuel_litres_prevq.pipe(np.log1p) / config['normalization']['CLV_fuel'],
+                'CLV_nonfuel': val.nonfuel_prevq.clip(lower=0).pipe(np.log1p) / config['normalization']['CLV_nonfuel'],
+                'Opportunity': np.full(len(val), 'Stable')}
+        preds, iters = fit_predict(train, val, labels, valid=val)
+        iters_seen.append(iters)
+        print(f'[val {vc}] train cutoffs {train_cs[0]}..{train_cs[-1]} ({len(train)} rows)')
+        print(f'  baseline (last quarter / Stable): {score(val, base)}')
+        print(f'  lightgbm:                         {score(val, preds)}  iters={iters}')
+
+    if args.no_submit:
+        return
+    n_iter = {k: int(np.mean([i[k] for i in iters_seen]) * 1.1) for k in iters_seen[0]}
+    train = pd.concat(snaps.values(), ignore_index=True)
+    test = snapshot(d, config, TEST_CUTOFF, labelled=False)
+    ids = pd.read_csv(DATA / 'test.csv', dtype=str).ID
+    assert set(ids) == set(test.ID), 'test IDs differ from eligible customers at cutoff'
+    preds, _ = fit_predict(train, test, labels, n_iter=n_iter)
+    sub = pd.DataFrame({'ID': test.ID, 'CLV_fuel': preds['CLV_fuel'],
+                        'CLV_nonfuel': preds['CLV_nonfuel'], 'Opportunity': preds['Opportunity']})
+    sub = sub.set_index('ID').loc[ids].reset_index()
+    out = ROOT / 'submissions'
+    out.mkdir(exist_ok=True)
+    sub.to_csv(out / 'submission.csv', index=False)
+    print(f'Wrote {out / "submission.csv"} ({len(sub)} rows)  n_iter={n_iter}')
+    print(sub.Opportunity.value_counts(normalize=True).round(3).to_string())
+
+
+if __name__ == '__main__':
+    main()
