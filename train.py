@@ -36,6 +36,19 @@ CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min
                   n_estimators=3000, random_state=SEED, verbose=-1)
 
 
+# Additive log-probability biases: weighted F1 rewards predicting the smaller classes more often than
+# argmax does. Tuned by coordinate ascent on validation probabilities from the 2025-06..09 cutoffs;
+# tuning on three folds and scoring the fourth raised F1 on every fold (mean 0.498 -> 0.508).
+CLASS_BIAS = {'Stable': -0.2, 'Inactivity': -0.2, 'Existing-category growth: Other': 0.2,
+              'Existing-category growth: Beverages': 0.7, 'Existing-category growth: Food & beverage': 0.7}
+ADOPTION_BIAS = 1.0  # shared by every 'New category adoption' class
+
+
+def decide(proba, labels):
+    bias = np.array([CLASS_BIAS.get(l, ADOPTION_BIAS if l.startswith('New') else 0.0) for l in labels])
+    return np.array(labels)[(np.log(proba + 1e-9) + bias).argmax(1)]
+
+
 def snapshot(d, config, cutoff, labelled=True):
     path = CACHE / f'snap_{cutoff}.pkl'
     if path.exists():
@@ -90,7 +103,7 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
     proba = np.zeros((len(Xt), len(labels)))
     proba[:, m.classes_] = m.predict_proba(Xt)
     preds['proba'] = proba
-    preds['Opportunity'] = np.array(labels)[proba.argmax(1)]
+    preds['Opportunity'] = decide(proba, labels)
     iters['Opportunity'] = m.best_iteration_ or params['n_estimators']
     return preds, iters
 

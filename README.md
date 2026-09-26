@@ -56,6 +56,8 @@ The result is about 68k training rows with no leakage from the future, built the
 - the cutoff month, for seasonality
 
 **Models.** Three LightGBM models: regressions on the normalised `CLV_fuel` and `CLV_nonfuel` targets (predictions clipped at 0), and a 17-class classifier for `Opportunity`.
+The class chosen is the argmax of the log-probabilities plus a bias for each class (`CLASS_BIAS` in `train.py`).
+Weighted F1 rewards predicting the smaller growth and adoption classes more often than plain argmax does.
 
 **Validation.** There are two time-based folds, with validation cutoffs 2025-08-01 and 2025-09-01.
 Each fold trains only on snapshots whose outcome window ends by the validation cutoff.
@@ -80,12 +82,16 @@ A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
 | Baseline: repeat last quarter, predict "Stable" (2025-09-01 cutoff) | 0.024 | 0.691 | 0.930 | 0.113 |
 | v1 validation, 2025-09-01 cutoff | 0.2841 | 0.602 | 0.749 | 0.509 |
 | v1 public leaderboard | 0.29996 | 0.593 | 0.727 | 0.519 |
-| v2 validation, 2025-08-01 cutoff | 0.2830 | 0.605 | 0.736 | 0.497 |
 | v2 validation, 2025-09-01 cutoff | 0.2858 | 0.596 | 0.746 | 0.505 |
+| v2 public leaderboard | 0.29969 | 0.590 | 0.727 | 0.516 |
+| v3 public leaderboard | 0.30476 | 0.590 | 0.727 | 0.528 |
 
-Changes in v2: the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`).
+- **v2** added the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`). Fuel RMSE went down; the F1 change was within noise.
+- **v3** changed only how the `Opportunity` label is chosen: it added the class biases. The biases were tuned on three of the four 2025-06..09 folds and scored on the fourth, rotating through all four. Weighted F1 rose on every fold, from 0.498 to 0.508 on average. On the public leaderboard, F1 rose from 0.516 to 0.528.
 
-These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, and per-class probability scaling for the classifier.
+The validation scores `train.py` prints for v3 are optimistic, because the biases were tuned on those same folds.
+
+These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, a more regularised classifier, and matching the predicted class mix to the latest labelled quarter.
 
 ## Files
 
