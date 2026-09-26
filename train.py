@@ -34,13 +34,15 @@ REG_PARAMS = dict(objective='regression', learning_rate=0.02, num_leaves=31, min
 CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min_child_samples=30,
                   subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=1.0,
                   n_estimators=3000, random_state=SEED, verbose=-1)
+# The Opportunity probabilities average two classifiers: the one above and a more regularised one
+CLF_CONFIGS = [CLF_PARAMS, dict(CLF_PARAMS, learning_rate=0.02, min_child_samples=300, colsample_bytree=0.3)]
 
 
 # Additive log-probability biases: weighted F1 rewards predicting the smaller classes more often than
 # argmax does. Tuned by coordinate ascent on validation probabilities from the 2025-06..09 cutoffs;
-# tuning on three folds and scoring the fourth raised F1 on every fold (mean 0.498 -> 0.508).
-CLASS_BIAS = {'Stable': -0.2, 'Inactivity': -0.2, 'Existing-category growth: Other': 0.2,
-              'Existing-category growth: Beverages': 0.7, 'Existing-category growth: Food & beverage': 0.7}
+# tuning on three folds and scoring the fourth raised F1 from 0.500 (argmax) to 0.513.
+CLASS_BIAS = {'Stable': -0.3, 'Inactivity': -0.3, 'Existing-category growth: Other': 0.2,
+              'Existing-category growth: Beverages': 0.7, 'Existing-category growth: Food & beverage': 0.5}
 ADOPTION_BIAS = 1.0  # shared by every 'New category adoption' class
 
 
@@ -91,20 +93,22 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
         preds[target] = np.clip(m.predict(Xt), 0, None)
         iters[target] = m.best_iteration_ or params['n_estimators']
     y = train.Opportunity.map({l: i for i, l in enumerate(labels)})
-    params = dict(CLF_PARAMS, n_estimators=n_iter['Opportunity'] if n_iter else CLF_PARAMS['n_estimators'],
-                  num_class=len(labels))
-    m = lgb.LGBMClassifier(**params)
-    kw = {}
-    if valid is not None:
-        yv = valid.Opportunity.map({l: i for i, l in enumerate(labels)})
-        kw = dict(eval_set=[(valid[feature_cols(train)], yv)],
-                  callbacks=[lgb.early_stopping(200, verbose=False)])
-    m.fit(X, y, **kw)
     proba = np.zeros((len(Xt), len(labels)))
-    proba[:, m.classes_] = m.predict_proba(Xt)
+    for j, clf_params in enumerate(CLF_CONFIGS):
+        key = f'Opportunity_{j}'
+        params = dict(clf_params, n_estimators=n_iter[key] if n_iter else clf_params['n_estimators'],
+                      num_class=len(labels))
+        m = lgb.LGBMClassifier(**params)
+        kw = {}
+        if valid is not None:
+            yv = valid.Opportunity.map({l: i for i, l in enumerate(labels)})
+            kw = dict(eval_set=[(valid[feature_cols(train)], yv)],
+                      callbacks=[lgb.early_stopping(200, verbose=False)])
+        m.fit(X, y, **kw)
+        proba[:, m.classes_] += m.predict_proba(Xt) / len(CLF_CONFIGS)
+        iters[key] = m.best_iteration_ or params['n_estimators']
     preds['proba'] = proba
     preds['Opportunity'] = decide(proba, labels)
-    iters['Opportunity'] = m.best_iteration_ or params['n_estimators']
     return preds, iters
 
 

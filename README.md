@@ -53,9 +53,10 @@ The result is about 68k training rows with no leakage from the future, built the
 - quarter-over-quarter context: fuel rands and non-fuel spend in the quarter before last, and the previous quarter compared with the customer's 12-month average (growth labels compare quarter to quarter)
 - regularity: weeks active out of the last 13, variability of weekly litres, median gap between fuel purchases
 - same season last year: activity in the outcome window shifted back 12 months, and in the quarter before it. These are left missing when the release doesn't cover the window, which is the case for cutoffs before 2025-04-01 and 2025-07-01 respectively.
+- the growth rule as features: for each category, the customer's average quarterly spend over the last 12 months minus last quarter's spend, which estimates the increase if spending returns to normal. Each category is flagged if that increase would pass the R20 and 25% thresholds. These are summarised by label group (Fuel, Beverages, Food & beverage, Other) as the largest increase, the number of qualifying categories and the group that would win. Each category also gets spend for the quarter before last and for the last 12 months.
 - the cutoff month, for seasonality
 
-**Models.** Three LightGBM models: regressions on the normalised `CLV_fuel` and `CLV_nonfuel` targets (predictions clipped at 0), and a 17-class classifier for `Opportunity`.
+**Models.** LightGBM throughout: one regression each for the normalised `CLV_fuel` and `CLV_nonfuel` targets (predictions clipped at 0), and two 17-class classifiers for `Opportunity`, one of them more strongly regularised, whose probabilities are averaged (`CLF_CONFIGS`).
 The class chosen is the argmax of the log-probabilities plus a bias for each class (`CLASS_BIAS` in `train.py`).
 Weighted F1 rewards predicting the smaller growth and adoption classes more often than plain argmax does.
 
@@ -85,13 +86,16 @@ A 0.01 change in either RMSE is worth about as much as a 0.01 change in F1.
 | v2 validation, 2025-09-01 cutoff | 0.2858 | 0.596 | 0.746 | 0.505 |
 | v2 public leaderboard | 0.29969 | 0.590 | 0.727 | 0.516 |
 | v3 public leaderboard | 0.30476 | 0.590 | 0.727 | 0.528 |
+| v4 public leaderboard | 0.30840 | 0.589 | 0.727 | 0.537 |
 
 - **v2** added the quarter-over-quarter, regularity and same-season features, and a more strongly regularised regressor (`num_leaves=31`, `min_child_samples=500`, `colsample_bytree=0.3`, `learning_rate=0.02`). Fuel RMSE went down; the F1 change was within noise.
 - **v3** changed only how the `Opportunity` label is chosen: it added the class biases. The biases were tuned on three of the four 2025-06..09 folds and scored on the fourth, rotating through all four. Weighted F1 rose on every fold, from 0.498 to 0.508 on average. On the public leaderboard, F1 rose from 0.516 to 0.528.
 
-The validation scores `train.py` prints for v3 are optimistic, because the biases were tuned on those same folds.
+- **v4** added the growth-rule features, averaged the two classifiers and re-tuned the biases. Scored the same held-out way as v3, F1 rose from 0.508 to 0.513, with regression unchanged. On the public leaderboard, F1 rose from 0.528 to 0.537.
 
-These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, a more regularised classifier, and matching the predicted class mix to the latest labelled quarter.
+The validation scores `train.py` prints from v3 onwards are optimistic, because the biases were tuned on those same folds.
+
+These gave no reliable improvement: recency-weighting snapshots, dropping early snapshots, adding mid-month cutoffs, a regularised classifier on its own, matching the predicted class mix to the latest labelled quarter, and extra weight on rare classes during training (F1 0.506, because it overlaps with the biases).
 
 ## Files
 

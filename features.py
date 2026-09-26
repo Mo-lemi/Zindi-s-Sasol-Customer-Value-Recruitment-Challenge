@@ -138,15 +138,47 @@ def build_features(d, cutoff, ids, config):
     prev_spend = h[h.in_scope & in_prev].groupby(['ID', 'cat']).amt.sum().unstack()
     last_seen = q.groupby(['ID', 'cat']).age.min().unstack()
     all_spend = h[h.in_scope].groupby(['ID', 'cat']).amt.sum().unstack()
+    q2_spend = h[h.in_scope & q2].groupby(['ID', 'cat']).amt.sum().unstack()
+    year_spend = h[h.in_scope & (h.age < 365)].groupby(['ID', 'cat']).amt.sum().unstack()
     per_cat = {}
     for c in cats:
         key = c.replace(' ', '_').replace('&', 'and')
-        for name, table in [('baskets', ever), ('prevq', prev_spend), ('recency', last_seen), ('spend', all_spend)]:
+        for name, table in [('baskets', ever), ('prevq', prev_spend), ('recency', last_seen), ('spend', all_spend),
+                            ('q2', q2_spend), ('year', year_spend)]:
             per_cat[f'cat_{name}_{key}'] = table[c] if c in table else np.nan
     f = pd.concat([f, pd.DataFrame(per_cat, index=f.index)], axis=1)
 
+    # Label logic as features: if next quarter reverts to the customer's average quarter, which
+    # categories would pass the growth thresholds, and by how much?
+    def grid(table):
+        return table.reindex(index=f.index, columns=cats).fillna(0)
+    prev_m, bought = grid(prev_spend), grid(ever).gt(0)
+    avg_q = grid(year_spend).div(quarters, axis=0)
+    inc = (avg_q - prev_m).where(bought)
+    qual = bought & (avg_q - prev_m >= config['growth_min_rand']) & \
+        (avg_q > prev_m.clip(lower=0) * (1 + config['growth_min_relative']))
+    groups = {'fuel': 'Fuel', 'bev': 'Beverages', 'fnb': 'Food & beverage', 'other': 'Other'}
+    group_of = {c: config['category_mapping'][c]['Existing-category growth'] for c in cats}
+    grp = {}
+    best = pd.Series(0.0, index=f.index)
+    best_group = pd.Series(0, index=f.index)
+    for code, (key, label) in enumerate(groups.items(), start=1):
+        cols = [c for c in cats if group_of[c] == label]
+        grp[f'grp_{key}_inc_max'] = inc[cols].max(axis=1)
+        grp[f'grp_{key}_qual_n'] = qual[cols].sum(axis=1)
+        grp[f'grp_{key}_prevq'] = prev_m[cols].sum(axis=1)
+        grp[f'grp_{key}_q2'] = grid(q2_spend)[cols].sum(axis=1)
+        grp[f'grp_{key}_avgq'] = avg_q[cols].sum(axis=1)
+        top = inc[cols].where(qual[cols]).max(axis=1).fillna(0)
+        best_group = best_group.where(top <= best, code)
+        best = best.where(top <= best, top)
+    grp['heur_best_inc'] = best
+    grp['heur_best_group'] = best_group
+    grp['heur_qual_n'] = qual.sum(axis=1)
+    f = pd.concat([f, pd.DataFrame(grp, index=f.index)], axis=1)
+
     count_cols = [c for c in f.columns if not c.endswith(('recency_days', '_gap_days', 'recency_over_gap',
-                                                          '_ly', '_ly_prev', '_ly_growth'))
+                                                          '_ly', '_ly_prev', '_ly_growth', '_inc_max'))
                   and not c.startswith(('cat_recency_', 'litres_per', 'top_store', 'fuel_price',
                                         'weekly_litres_cv', 'fuel_gap_median'))]
     f[count_cols] = f[count_cols].fillna(0)
