@@ -38,17 +38,35 @@ CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min
 CLF_CONFIGS = [CLF_PARAMS, dict(CLF_PARAMS, learning_rate=0.02, min_child_samples=300, colsample_bytree=0.3)]
 
 
-# Additive log-probability biases: weighted F1 rewards predicting the smaller classes more often than
-# argmax does. Tuned by coordinate ascent on validation probabilities from the 2025-06..09 cutoffs;
-# tuning on three folds and scoring the fourth raised F1 from 0.500 (argmax) to 0.513.
-CLASS_BIAS = {'Stable': -0.3, 'Inactivity': -0.3, 'Existing-category growth: Other': 0.2,
-              'Existing-category growth: Beverages': 0.7, 'Existing-category growth: Food & beverage': 0.5}
-ADOPTION_BIAS = 1.0  # shared by every 'New category adoption' class
+def decide(proba, labels, max_passes=20):
+    """Choose the labels that maximise the expected weighted F1 of the whole prediction set.
 
-
-def decide(proba, labels):
-    bias = np.array([CLASS_BIAS.get(l, ADOPTION_BIAS if l.startswith('New') else 0.0) for l in labels])
-    return np.array(labels)[(np.log(proba + 1e-9) + bias).argmax(1)]
+    Weighted F1 is sum_k n_k * 2 TP_k / (n_k + m_k) / N, where n_k is the true count of class k and m_k the
+    predicted count. Plugging in n_k = sum_i p_ik and TP_k = sum of p_ik over customers labelled k, each
+    customer in turn moves to the label that most increases this estimate, until no label changes. This
+    predicts the smaller classes more often than argmax does, and adapts to the class mix of the set being
+    labelled; on four validation folds it beat per-class biases tuned on the other folds (F1 0.514 vs 0.513).
+    """
+    n_cust, k = proba.shape
+    n = proba.sum(0)
+    pred = proba.argmax(1)
+    m = np.bincount(pred, minlength=k).astype(float)
+    tp = np.bincount(pred, weights=proba[np.arange(n_cust), pred], minlength=k)
+    order = np.random.RandomState(SEED).permutation(n_cust)
+    for _ in range(max_passes):
+        changed = 0
+        for i in order:
+            old = pred[i]
+            m[old] -= 1
+            tp[old] -= proba[i, old]
+            new = int((n * ((tp + proba[i]) / (n + m + 1) - tp / np.maximum(n + m, 1e-12))).argmax())
+            pred[i] = new
+            m[new] += 1
+            tp[new] += proba[i, new]
+            changed += new != old
+        if not changed:
+            break
+    return np.array(labels)[pred]
 
 
 def snapshot(d, config, cutoff, labelled=True):
@@ -72,6 +90,11 @@ def snapshot(d, config, cutoff, labelled=True):
 
 def feature_cols(df):
     return [c for c in df.columns if c not in ('ID', 'cutoff', 'CLV_fuel', 'CLV_nonfuel', 'Opportunity')]
+
+
+def clf_cols(df):
+    """The Opportunity classifier leaves out the x_ features, which only helped the regressors."""
+    return [c for c in feature_cols(df) if not c.startswith('x_')]
 
 
 def rmse(a, b):
@@ -111,7 +134,8 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
 
 def fit_opportunity(train, test, labels, n_iter=None, valid=None):
     """Average the class probabilities of the CLF_CONFIGS classifiers; returns probabilities and iterations."""
-    X, Xt = train[feature_cols(train)], test[feature_cols(train)]
+    cols = clf_cols(train)
+    X, Xt = train[cols], test[cols]
     index = {l: i for i, l in enumerate(labels)}
     proba = np.zeros((len(Xt), len(labels)))
     iters = {}
@@ -122,7 +146,7 @@ def fit_opportunity(train, test, labels, n_iter=None, valid=None):
         m = lgb.LGBMClassifier(**params)
         kw = {}
         if valid is not None:
-            kw = dict(eval_set=[(valid[feature_cols(train)], valid.Opportunity.map(index))],
+            kw = dict(eval_set=[(valid[cols], valid.Opportunity.map(index))],
                       callbacks=[lgb.early_stopping(200, verbose=False)])
         m.fit(X, train.Opportunity.map(index), **kw)
         proba[:, m.classes_] += m.predict_proba(Xt) / len(CLF_CONFIGS)

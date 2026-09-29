@@ -182,4 +182,108 @@ def build_features(d, cutoff, ids, config):
                   and not c.startswith(('cat_recency_', 'litres_per', 'top_store', 'fuel_price',
                                         'weekly_litres_cv', 'fuel_gap_median'))]
     f[count_cols] = f[count_cols].fillna(0)
-    return f.assign(cutoff_month=t.month).astype('float64').copy()
+    extra = pd.concat([store_features(h, f.index), habit_features(h, f.index), product_features(h, f.index),
+                       fill_features(h, f.index)], axis=1)
+    return pd.concat([f, extra], axis=1).astype('float64').copy().assign(cutoff_month=float(t.month))
+
+
+# Extra features, prefixed x_, used by the CLV regressors only (the Opportunity classifier did not gain from them)
+
+def store_features(h, ids):
+    """Health of the customer's main store: closures, trend, and how many of its customers recently lapsed."""
+    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), loc=('LocationId', 'first'), age=('age', 'min'))
+    main = b.groupby(['ID', 'loc']).size().reset_index(name='n').sort_values(['ID', 'n'])
+    main = main.drop_duplicates('ID', keep='last').set_index('ID')['loc']
+    s = b.groupby('loc').agg(store_last=('age', 'min'), store_first=('age', 'max'))
+    s['store_b30'] = b[b.age < 30].groupby('loc').size()
+    s['store_b90'] = b[b.age < 90].groupby('loc').size()
+    s['store_b90_180'] = b[(b.age >= 90) & (b.age < 180)].groupby('loc').size()
+    s = s.fillna({'store_b30': 0, 'store_b90': 0, 'store_b90_180': 0})
+    s['store_trend'] = (s.store_b90 + 5) / (s.store_b90_180 + 5)
+    s['store_trend30'] = (3 * s.store_b30 + 5) / (s.store_b90 + 5)
+    # Lapse rate: customers seen at the store 3-6 months ago with no basket anywhere in the last 3 months
+    seen = b[(b.age >= 91) & (b.age < 182)][['ID', 'loc']].drop_duplicates()
+    seen['lapsed'] = ~seen.ID.isin(set(b[b.age < 91].ID))
+    s['store_lapse'] = seen.groupby('loc').lapsed.mean()
+    s['store_lapse_n'] = seen.groupby('loc').size()
+    s['store_active_share'] = b[b.age < 30].groupby('loc').ID.nunique() / b[b.age < 180].groupby('loc').ID.nunique()
+    f = s.reindex(main.reindex(ids).to_numpy())
+    f.index = ids
+    rec = b[b.age < 91]
+    f['main_share_90d'] = rec['loc'].eq(rec.ID.map(main)).groupby(rec.ID).mean()
+    return f.add_prefix('x_')
+
+
+def habit_features(h, ids):
+    """When the customer shops: time of day, weekends, weekday commuting peak, distinct days."""
+    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), time=('_time', 'first'), age=('age', 'min'))
+    hour = b.time.dt.hour + b.time.dt.minute / 60
+    dow = b.time.dt.dayofweek
+    g = b.assign(hour=hour, wkend=dow >= 5, peak=hour.between(5.5, 9) & (dow < 5), night=(hour >= 20) | (hour < 5),
+                 day=b.time.dt.normalize(), dow=dow).groupby('ID')
+    f = pd.DataFrame(index=ids)
+    f['hour_mean'] = g.hour.mean()
+    f['hour_std'] = g.hour.std()
+    f['wkend_share'] = g.wkend.mean()
+    f['peak_share'] = g.peak.mean()
+    f['night_share'] = g.night.mean()
+    f['days_active'] = g.day.nunique()
+    f['days_active_90d'] = b[b.age < 91].assign(day=lambda x: x.time.dt.normalize()).groupby('ID').day.nunique()
+    f['dow_n'] = g.dow.nunique()
+    return f.add_prefix('x_')
+
+
+def product_features(h, ids):
+    """Fuel grade, promotion use and the breadth of non-fuel products bought."""
+    f = pd.DataFrame(index=ids)
+    fuel = h[h.is_fuel]
+    f['diesel_share'] = fuel.ItemCategoryLevel3.str.contains('Diesel', case=False).groupby(fuel.ID).mean()
+    f['fuel_premium_share'] = fuel.ItemName.str.contains('95|DIESEL 10', case=False).groupby(fuel.ID).mean()
+    mod = pd.to_numeric(h.TotalModifierAmount, errors='coerce').fillna(0)
+    f['promo_share'] = mod.ne(0).groupby(h.ID).mean()
+    f['promo_amt'] = mod.groupby(h.ID).sum()
+    nf = h[h.nonfuel & h.qualifying]
+    f['nf_items_per_basket'] = nf.groupby('ID').size() / nf.groupby('ID').TransactionId.nunique()
+    f['n_products'] = nf.groupby('ID').StockItemId.nunique()
+    f['last_basket_amt'] = h.sort_values('_time').groupby('ID').TransactionTotalInclAmount.last().astype(float)
+    return f.add_prefix('x_')
+
+
+def fill_features(h, ids):
+    """Fill-up timing against the customer's usual rhythm, and their history of lapsing and returning."""
+    f = pd.DataFrame(index=ids)
+    fuel = h[h.is_fuel]
+    # One fill-up per customer per day: several fuel transactions in one visit would shrink the gaps
+    fb = fuel.assign(day=fuel._time.dt.normalize()).groupby(['ID', 'day']).agg(
+        qty=('qty', 'sum'), amt=('amt', 'sum'), age=('age', 'min')).reset_index().sort_values(['ID', 'age'])
+    for w in (7, 14):
+        f[f'fuel_litres_{w}d'] = fb[fb.age < w].groupby('ID').qty.sum()
+    rank = fb.groupby('ID').cumcount()
+    last, second = fb[rank == 0].set_index('ID'), fb[rank == 1].set_index('ID')
+    f['last_fill_litres'] = last.qty
+    f['last_fill_amt'] = last.amt
+    f['last_gap'] = second.age - last.age
+    med_gap = fb.groupby('ID').age.diff().groupby(fb.ID).median()
+    exp_fills = (91.3 / med_gap.clip(lower=1)).reindex(ids)
+    f['fills_vs_expected'] = fb[fb.age < 91.3].groupby('ID').size().reindex(ids).fillna(0) / exp_fills
+    f['exp_fills_next_q'] = exp_fills
+    f['mean_fill_litres_365'] = fb[fb.age < 365].groupby('ID').qty.mean()
+    f['exp_litres_next_q'] = f.exp_fills_next_q * f.mean_fill_litres_365
+    # Linear trend of monthly litres over the last 6 months, relative to the customer's mean
+    months = np.floor(fb.age / 30.4).astype(int)
+    m = fb[months < 6].assign(m=months[months < 6]).groupby(['ID', 'm']).qty.sum().unstack(fill_value=0)
+    m = m.reindex(columns=range(6), fill_value=0)
+    xc = -np.arange(6.0) + 2.5
+    f['litres_slope6'] = pd.Series((m.values - m.values.mean(1, keepdims=True)) @ xc / (xc ** 2).sum()
+                                   / (m.values.mean(1) + 10), index=m.index)
+    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), age=('age', 'min')).sort_values(['ID', 'age'])
+    gap = b.groupby('ID').age.diff()
+    f['n_returns_60d'] = b[gap > 60].groupby('ID').size()
+    f['max_gap'] = gap.groupby(b.ID).max()
+    f['gap_p90'] = gap.groupby(b.ID).quantile(0.9)
+    f['recency_over_maxgap'] = b.groupby('ID').age.min() / f.max_gap.clip(lower=1)
+    f['active_month_ratio'] = (h.assign(mo=h._time.dt.to_period('M')).groupby('ID').mo.nunique()
+                               / (h.groupby('ID').age.max() / 30.4).clip(lower=1))
+    f[['fuel_litres_7d', 'fuel_litres_14d', 'n_returns_60d']] = f[['fuel_litres_7d', 'fuel_litres_14d',
+                                                                    'n_returns_60d']].fillna(0)
+    return f.add_prefix('x_')
