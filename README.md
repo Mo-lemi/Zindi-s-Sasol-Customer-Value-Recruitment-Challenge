@@ -167,6 +167,8 @@ Private leaderboard: to be added after the competition closes.
 - **Store-category specialists:** long-format models with one row per customer and store category, for growth and for first purchases. Their AUC per class was slightly below the classifier's, and blending left F1 unchanged (0.513).
 - **Fewer "Stable" predictions:** cutting the predicted Stable share from about 31% to 23% cost 0.009-0.015 F1 on the recent folds, and a model trained as of December 2024 did not prefer fewer Stable in the holiday quarter either.
 - **Correcting the class mix for its trend:** even the true class mix of each fold raised F1 by only 0.0003.
+- **Travel features** (from the author's domain knowledge: December travel, January relocation): share of fill-ups away from the home station, road trips (2+ away stations within 48 hours), fill-ups on travel days detected from the data (they pick out Easter, Christmas, school holidays and long weekends), new stations and a falling home-station share. Tested within the holiday quarters (Oct-Dec 2024 cutoffs) and ordinary ones (Jun-Aug 2025), with customers split 5 ways: Growth: Fuel AUC +0.002 in holiday quarters and -0.002 in ordinary ones, the seasonal pattern expected, but too small to matter, and log loss got slightly worse in both.
+- **Dec-Feb vs Sep-Nov:** regular customers' fuel spend fell by a median of 15% (43% fell by at least 25%, 26% grew by at least 25%). Holiday travel raises some customers' spend, but commuting stops for most.
 
 ## Reproducibility and error handling
 
