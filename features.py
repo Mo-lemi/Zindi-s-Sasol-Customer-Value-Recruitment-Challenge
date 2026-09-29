@@ -1,6 +1,8 @@
 """Customer-level features computed strictly from transactions before a cutoff."""
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import betaln, gammaln
 
 SCALE = 1_000_000  # label_rules stores _quantity/_amount as integers scaled by 1e6
 EXCLUDED = {'Value added services', 'Print media', 'Carrier Bags'}
@@ -182,108 +184,141 @@ def build_features(d, cutoff, ids, config):
                   and not c.startswith(('cat_recency_', 'litres_per', 'top_store', 'fuel_price',
                                         'weekly_litres_cv', 'fuel_gap_median'))]
     f[count_cols] = f[count_cols].fillna(0)
-    extra = pd.concat([store_features(h, f.index), habit_features(h, f.index), product_features(h, f.index),
-                       fill_features(h, f.index)], axis=1)
-    return pd.concat([f, extra], axis=1).astype('float64').copy().assign(cutoff_month=float(t.month))
+    f = pd.concat([f, extra_features(d, h, t, f.index, config)], axis=1)
+    return f.assign(cutoff_month=t.month).astype('float64').copy()
 
 
-# Extra features, prefixed x_, used by the CLV regressors only (the Opportunity classifier did not gain from them)
-
-def store_features(h, ids):
-    """Health of the customer's main store: closures, trend, and how many of its customers recently lapsed."""
-    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), loc=('LocationId', 'first'), age=('age', 'min'))
-    main = b.groupby(['ID', 'loc']).size().reset_index(name='n').sort_values(['ID', 'n'])
-    main = main.drop_duplicates('ID', keep='last').set_index('ID')['loc']
-    s = b.groupby('loc').agg(store_last=('age', 'min'), store_first=('age', 'max'))
-    s['store_b30'] = b[b.age < 30].groupby('loc').size()
-    s['store_b90'] = b[b.age < 90].groupby('loc').size()
-    s['store_b90_180'] = b[(b.age >= 90) & (b.age < 180)].groupby('loc').size()
-    s = s.fillna({'store_b30': 0, 'store_b90': 0, 'store_b90_180': 0})
-    s['store_trend'] = (s.store_b90 + 5) / (s.store_b90_180 + 5)
-    s['store_trend30'] = (3 * s.store_b30 + 5) / (s.store_b90 + 5)
-    # Lapse rate: customers seen at the store 3-6 months ago with no basket anywhere in the last 3 months
-    seen = b[(b.age >= 91) & (b.age < 182)][['ID', 'loc']].drop_duplicates()
-    seen['lapsed'] = ~seen.ID.isin(set(b[b.age < 91].ID))
-    s['store_lapse'] = seen.groupby('loc').lapsed.mean()
-    s['store_lapse_n'] = seen.groupby('loc').size()
-    s['store_active_share'] = b[b.age < 30].groupby('loc').ID.nunique() / b[b.age < 180].groupby('loc').ID.nunique()
-    f = s.reindex(main.reindex(ids).to_numpy())
-    f.index = ids
-    rec = b[b.age < 91]
-    f['main_share_90d'] = rec['loc'].eq(rec.ID.map(main)).groupby(rec.ID).mean()
-    return f.add_prefix('x_')
+# ---------------------------------------------------------------------------------------------------------------
+# Extra feature groups for the CLV regressors (train.REG_EXTRA picks which target uses which):
+#   bg_  BG/NBD and Gamma-Gamma customer-value models
+#   hr_  the growth rule applied to the customer's own past quarters
+#   tm_  time of day and day of week
 
 
-def habit_features(h, ids):
-    """When the customer shops: time of day, weekends, weekday commuting peak, distinct days."""
-    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), time=('_time', 'first'), age=('age', 'min'))
-    hour = b.time.dt.hour + b.time.dt.minute / 60
-    dow = b.time.dt.dayofweek
-    g = b.assign(hour=hour, wkend=dow >= 5, peak=hour.between(5.5, 9) & (dow < 5), night=(hour >= 20) | (hour < 5),
-                 day=b.time.dt.normalize(), dow=dow).groupby('ID')
-    f = pd.DataFrame(index=ids)
-    f['hour_mean'] = g.hour.mean()
-    f['hour_std'] = g.hour.std()
-    f['wkend_share'] = g.wkend.mean()
-    f['peak_share'] = g.peak.mean()
-    f['night_share'] = g.night.mean()
-    f['days_active'] = g.day.nunique()
-    f['days_active_90d'] = b[b.age < 91].assign(day=lambda x: x.time.dt.normalize()).groupby('ID').day.nunique()
-    f['dow_n'] = g.dow.nunique()
-    return f.add_prefix('x_')
+def bgnbd_fit(x, tx, T):
+    """Maximum-likelihood BG/NBD parameters (r, alpha, a, b) from repeat purchases x, recency tx and age T."""
+    def nll(log_params):
+        r, alpha, a, b = np.exp(log_params)
+        a1 = gammaln(r + x) - gammaln(r) + r * np.log(alpha)
+        a2 = betaln(a, b + x) - betaln(a, b) - (r + x) * np.log(alpha + T)
+        with np.errstate(invalid='ignore'):
+            a3 = np.where(x > 0, betaln(a + 1, np.maximum(b + x - 1, 1e-9)) - betaln(a, b)
+                          - (r + x) * np.log(alpha + tx), -np.inf)
+        return -(a1 + np.logaddexp(a2, a3)).sum()
+    res = minimize(nll, np.zeros(4), method='L-BFGS-B', bounds=[(-6, 6)] * 4)
+    return np.exp(res.x)
 
 
-def product_features(h, ids):
-    """Fuel grade, promotion use and the breadth of non-fuel products bought."""
-    f = pd.DataFrame(index=ids)
-    fuel = h[h.is_fuel]
-    f['diesel_share'] = fuel.ItemCategoryLevel3.str.contains('Diesel', case=False).groupby(fuel.ID).mean()
-    f['fuel_premium_share'] = fuel.ItemName.str.contains('95|DIESEL 10', case=False).groupby(fuel.ID).mean()
-    mod = pd.to_numeric(h.TotalModifierAmount, errors='coerce').fillna(0)
-    f['promo_share'] = mod.ne(0).groupby(h.ID).mean()
-    f['promo_amt'] = mod.groupby(h.ID).sum()
-    nf = h[h.nonfuel & h.qualifying]
-    f['nf_items_per_basket'] = nf.groupby('ID').size() / nf.groupby('ID').TransactionId.nunique()
-    f['n_products'] = nf.groupby('ID').StockItemId.nunique()
-    f['last_basket_amt'] = h.sort_values('_time').groupby('ID').TransactionTotalInclAmount.last().astype(float)
-    return f.add_prefix('x_')
+def bgnbd_predict(params, x, tx, T, horizon):
+    """P(customer still active) and expected purchases in the next `horizon` time units.
+
+    Expected purchases use P(alive) x posterior purchase rate (r + x) / (alpha + T) x horizon. The exact
+    formula needs a hypergeometric function that overflows for customers with hundreds of visits.
+    """
+    r, alpha, a, b = params
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        ratio = np.where(x > 0, a / np.maximum(b + x - 1, 1e-9) * ((alpha + T) / (alpha + tx)) ** (r + x), 0.0)
+        p_alive = 1 / (1 + ratio)
+    return p_alive, p_alive * (r + x) / (alpha + T) * horizon
 
 
-def fill_features(h, ids):
-    """Fill-up timing against the customer's usual rhythm, and their history of lapsing and returning."""
-    f = pd.DataFrame(index=ids)
-    fuel = h[h.is_fuel]
-    # One fill-up per customer per day: several fuel transactions in one visit would shrink the gaps
-    fb = fuel.assign(day=fuel._time.dt.normalize()).groupby(['ID', 'day']).agg(
-        qty=('qty', 'sum'), amt=('amt', 'sum'), age=('age', 'min')).reset_index().sort_values(['ID', 'age'])
-    for w in (7, 14):
-        f[f'fuel_litres_{w}d'] = fb[fb.age < w].groupby('ID').qty.sum()
-    rank = fb.groupby('ID').cumcount()
-    last, second = fb[rank == 0].set_index('ID'), fb[rank == 1].set_index('ID')
-    f['last_fill_litres'] = last.qty
-    f['last_fill_amt'] = last.amt
-    f['last_gap'] = second.age - last.age
-    med_gap = fb.groupby('ID').age.diff().groupby(fb.ID).median()
-    exp_fills = (91.3 / med_gap.clip(lower=1)).reindex(ids)
-    f['fills_vs_expected'] = fb[fb.age < 91.3].groupby('ID').size().reindex(ids).fillna(0) / exp_fills
-    f['exp_fills_next_q'] = exp_fills
-    f['mean_fill_litres_365'] = fb[fb.age < 365].groupby('ID').qty.mean()
-    f['exp_litres_next_q'] = f.exp_fills_next_q * f.mean_fill_litres_365
-    # Linear trend of monthly litres over the last 6 months, relative to the customer's mean
-    months = np.floor(fb.age / 30.4).astype(int)
-    m = fb[months < 6].assign(m=months[months < 6]).groupby(['ID', 'm']).qty.sum().unstack(fill_value=0)
-    m = m.reindex(columns=range(6), fill_value=0)
-    xc = -np.arange(6.0) + 2.5
-    f['litres_slope6'] = pd.Series((m.values - m.values.mean(1, keepdims=True)) @ xc / (xc ** 2).sum()
-                                   / (m.values.mean(1) + 10), index=m.index)
-    b = h.groupby('TransactionId').agg(ID=('ID', 'first'), age=('age', 'min')).sort_values(['ID', 'age'])
-    gap = b.groupby('ID').age.diff()
-    f['n_returns_60d'] = b[gap > 60].groupby('ID').size()
-    f['max_gap'] = gap.groupby(b.ID).max()
-    f['gap_p90'] = gap.groupby(b.ID).quantile(0.9)
-    f['recency_over_maxgap'] = b.groupby('ID').age.min() / f.max_gap.clip(lower=1)
-    f['active_month_ratio'] = (h.assign(mo=h._time.dt.to_period('M')).groupby('ID').mo.nunique()
-                               / (h.groupby('ID').age.max() / 30.4).clip(lower=1))
-    f[['fuel_litres_7d', 'fuel_litres_14d', 'n_returns_60d']] = f[['fuel_litres_7d', 'fuel_litres_14d',
-                                                                    'n_returns_60d']].fillna(0)
-    return f.add_prefix('x_')
+def gamma_gamma(n, mean_value):
+    """Gamma-Gamma expected value per purchase, shrinking each customer's mean towards the population's."""
+    fit = (n >= 2) & (mean_value > 0)
+    x, m = n[fit], mean_value[fit]
+
+    def nll(log_params):
+        p, q, g = np.exp(log_params)
+        return -(gammaln(p * x + q) - gammaln(p * x) - gammaln(q) + q * np.log(g) + (p * x - 1) * np.log(m)
+                 + p * x * np.log(x) - (p * x + q) * np.log(g + m * x)).sum()
+    p, q, g = np.exp(minimize(nll, np.zeros(3), method='L-BFGS-B', bounds=[(-6, 8)] * 3).x)
+    if q <= 1:
+        return np.where(mean_value > 0, mean_value, np.nan)
+    return np.where(mean_value > 0, p * (g + n * mean_value) / (p * n + q - 1), np.nan)
+
+
+def customer_value_features(visits, ids, prefix, value=None):
+    """BG/NBD (and Gamma-Gamma when a per-visit value is given) features from one kind of visit."""
+    by = visits.groupby('ID')
+    n = by.size().reindex(ids)
+    first, last = by.age.max().reindex(ids), by.age.min().reindex(ids)
+    have = n.notna().to_numpy()
+    x = (n - 1).to_numpy()[have]
+    T_ = first.to_numpy()[have] / 7 + 1 / 7          # weeks since first visit (a day's grace)
+    tx = (first - last).to_numpy()[have] / 7
+    params = bgnbd_fit(x, tx, T_)
+    p_alive, expected = bgnbd_predict(params, x, tx, T_, 13)
+    out = pd.DataFrame(index=ids)
+    out[f'{prefix}_palive'] = np.nan
+    out[f'{prefix}_exp13w'] = np.nan
+    out.loc[have, f'{prefix}_palive'] = p_alive
+    out.loc[have, f'{prefix}_exp13w'] = expected
+    if value is not None:
+        mean_value = by[value].mean().reindex(ids).to_numpy()[have]
+        per_visit = gamma_gamma(n.to_numpy()[have], mean_value)
+        out[f'{prefix}_value'] = np.nan
+        out.loc[have, f'{prefix}_value'] = per_visit
+        out[f'{prefix}_exp_value13w'] = out[f'{prefix}_exp13w'] * out[f'{prefix}_value']
+    return out
+
+
+def past_growth_features(h, t, ids, data_start, config):
+    """The growth rule applied to the customer's own history, over rolling quarter pairs in the last year."""
+    edges = [t - pd.DateOffset(months=m) for m in range(15, -1, -1)]      # 15 monthly bins, oldest first
+    edge_array = np.array(edges, dtype='datetime64[ns]')
+    covered = np.array([lo >= data_start for lo in edges[:-1]])
+    first_month = np.searchsorted(edge_array, h.groupby('ID')._time.min().reindex(ids).to_numpy(), side='right') - 1
+    month = np.searchsorted(edge_array, h._time.to_numpy(), side='right') - 1
+    h = h.assign(month=month)[(month >= 0) & (month < 15)]
+
+    def monthly(rows, col):
+        return rows.groupby(['ID', 'month'])[col].sum().unstack(fill_value=0).reindex(
+            index=ids, columns=range(15), fill_value=0).to_numpy()
+    fuel = monthly(h[h.is_fuel], 'amt')
+    store = monthly(h[h.nonfuel], 'amt')
+    active = monthly(h[h.qualifying].assign(one=1), 'one')
+    rand, rel = config['growth_min_rand'], 1 + config['growth_min_relative']
+    grow_f, drop_f, grow_s, idle, ratio = [], [], [], [], []
+    for end in range(14, 8, -1):                 # quarter A ends at month bin `end`; quarter B is the 3 before it
+        a, b = slice(end - 2, end + 1), slice(end - 5, end - 2)
+        ok = covered[end - 5:end + 1].all() & (first_month < end - 2)
+        fa, fb, sa, sb = fuel[:, a].sum(1), fuel[:, b].sum(1), store[:, a].sum(1), store[:, b].sum(1)
+        grow_f.append(np.where(ok, (fa - fb >= rand) & (fa > np.maximum(fb, 0) * rel), np.nan))
+        drop_f.append(np.where(ok, fa < 0.8 * fb, np.nan))
+        grow_s.append(np.where(ok, (sa - sb >= rand) & (sa > np.maximum(sb, 0) * rel), np.nan))
+        idle.append(np.where(ok, active[:, a].sum(1) == 0, np.nan))
+        ratio.append(np.where(ok, np.log((fa + 50) / (fb + 50)), np.nan))
+    with np.errstate(invalid='ignore'):
+        return pd.DataFrame({
+            'hr_fuel_growth_rate': np.nanmean(grow_f, 0), 'hr_fuel_drop_rate': np.nanmean(drop_f, 0),
+            'hr_store_growth_rate': np.nanmean(grow_s, 0), 'hr_idle_quarter_rate': np.nanmean(idle, 0),
+            'hr_fuel_qoq_std': np.nanstd(ratio, 0), 'hr_fuel_qoq_mean': np.nanmean(ratio, 0),
+            'hr_n_quarters': np.sum(~np.isnan(ratio), 0)}, index=ids)
+
+
+def extra_features(d, h, t, ids, config):
+    """The bg_, hr_ and tm_ groups. The CLV regressors use them; the Opportunity classifier does not."""
+    baskets = h.groupby('TransactionId').agg(ID=('ID', 'first'), age=('age', 'min'), time=('_time', 'first'))
+    fuel_baskets = h[h.is_fuel].groupby('TransactionId').agg(ID=('ID', 'first'), age=('age', 'min'),
+                                                             rand=('amt', 'sum'))
+    store_baskets = h[h.nonfuel & h.qualifying].groupby('TransactionId').agg(
+        ID=('ID', 'first'), age=('age', 'min'), rand=('amt', 'sum'))
+
+    # Timing, over the last year of visits
+    year = baskets[baskets.age < 365]
+    hour, weekday, day = year.time.dt.hour, year.time.dt.dayofweek, year.time.dt.day
+    timing = pd.DataFrame({
+        'tm_morning_share': hour.between(5, 8).groupby(year.ID).mean(),
+        'tm_midday_share': hour.between(9, 14).groupby(year.ID).mean(),
+        'tm_evening_share': hour.between(15, 18).groupby(year.ID).mean(),
+        'tm_weekend_share': (weekday >= 5).groupby(year.ID).mean(),
+        'tm_payday_share': ((day >= 25) | (day <= 2)).groupby(year.ID).mean(),
+        'tm_hour_std': hour.groupby(year.ID).std(),
+        'tm_top_weekday_share': weekday.groupby(year.ID).agg(lambda s: s.value_counts(normalize=True).iloc[0]),
+    }).reindex(ids)
+
+    return pd.concat([customer_value_features(baskets, ids, 'bg_all'),
+                      customer_value_features(fuel_baskets, ids, 'bg_fuel', 'rand'),
+                      customer_value_features(store_baskets, ids, 'bg_store', 'rand'),
+                      past_growth_features(h, t, ids, d._time.min(), config),
+                      timing], axis=1)

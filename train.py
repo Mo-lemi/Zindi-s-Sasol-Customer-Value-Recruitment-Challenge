@@ -2,7 +2,8 @@
 
 Builds labelled monthly snapshots with the organisers' label_rules.py, validates on
 held-out cutoffs, then refits on every snapshot and predicts the 2025-12-01 cutoff.
-Usage: python train.py [--no-submit]
+Usage: python train.py [--version v5|v7] [--no-submit]
+  v5 (default): the best public score. v7: v5 plus extra regressor features (same Opportunity labels).
 """
 import argparse
 import json
@@ -18,7 +19,7 @@ from sklearn.metrics import f1_score
 ROOT = Path(__file__).parent
 DATA = ROOT / 'Data'
 sys.path.insert(0, str(DATA))
-import label_rules  # noqa: E402
+from Data import label_rules # noqa: E402
 from features import add_columns, build_features  # noqa: E402
 
 SEED = 42
@@ -36,37 +37,26 @@ CLF_PARAMS = dict(objective='multiclass', learning_rate=0.03, num_leaves=31, min
                   n_estimators=3000, random_state=SEED, verbose=-1)
 # The Opportunity probabilities average two classifiers: the one above and a more regularised one
 CLF_CONFIGS = [CLF_PARAMS, dict(CLF_PARAMS, learning_rate=0.02, min_child_samples=300, colsample_bytree=0.3)]
+# Extra feature groups from features.py and the regressors that use them, per version. v7: on four validation
+# folds the past-growth group (hr_) lowered fuel RMSE on every fold, and hr_ + bg_ + tm_ lowered non-fuel RMSE,
+# but the public leaderboard scored v7 below v5. The Opportunity classifier uses none of them in either version:
+# they made its validation F1 worse.
+EXTRA_PREFIXES = ('bg_', 'hr_', 'tm_')
+REG_EXTRA = {'v5': {'CLV_fuel': (), 'CLV_nonfuel': ()},
+             'v7': {'CLV_fuel': ('hr_',), 'CLV_nonfuel': ('hr_', 'bg_', 'tm_')}}
 
 
-def decide(proba, labels, max_passes=20):
-    """Choose the labels that maximise the expected weighted F1 of the whole prediction set.
+# Additive log-probability biases: weighted F1 rewards predicting the smaller classes more often than
+# argmax does. Tuned by coordinate ascent on validation probabilities from the 2025-06..09 cutoffs;
+# tuning on three folds and scoring the fourth raised F1 from 0.500 (argmax) to 0.513.
+CLASS_BIAS = {'Stable': -0.3, 'Inactivity': -0.3, 'Existing-category growth: Other': 0.2,
+              'Existing-category growth: Beverages': 0.7, 'Existing-category growth: Food & beverage': 0.5}
+ADOPTION_BIAS = 1.0  # shared by every 'New category adoption' class
 
-    Weighted F1 is sum_k n_k * 2 TP_k / (n_k + m_k) / N, where n_k is the true count of class k and m_k the
-    predicted count. Plugging in n_k = sum_i p_ik and TP_k = sum of p_ik over customers labelled k, each
-    customer in turn moves to the label that most increases this estimate, until no label changes. This
-    predicts the smaller classes more often than argmax does, and adapts to the class mix of the set being
-    labelled; on four validation folds it beat per-class biases tuned on the other folds (F1 0.514 vs 0.513).
-    """
-    n_cust, k = proba.shape
-    n = proba.sum(0)
-    pred = proba.argmax(1)
-    m = np.bincount(pred, minlength=k).astype(float)
-    tp = np.bincount(pred, weights=proba[np.arange(n_cust), pred], minlength=k)
-    order = np.random.RandomState(SEED).permutation(n_cust)
-    for _ in range(max_passes):
-        changed = 0
-        for i in order:
-            old = pred[i]
-            m[old] -= 1
-            tp[old] -= proba[i, old]
-            new = int((n * ((tp + proba[i]) / (n + m + 1) - tp / np.maximum(n + m, 1e-12))).argmax())
-            pred[i] = new
-            m[new] += 1
-            tp[new] += proba[i, new]
-            changed += new != old
-        if not changed:
-            break
-    return np.array(labels)[pred]
+
+def decide(proba, labels):
+    bias = np.array([CLASS_BIAS.get(l, ADOPTION_BIAS if l.startswith('New') else 0.0) for l in labels])
+    return np.array(labels)[(np.log(proba + 1e-9) + bias).argmax(1)]
 
 
 def snapshot(d, config, cutoff, labelled=True):
@@ -92,18 +82,17 @@ def feature_cols(df):
     return [c for c in df.columns if c not in ('ID', 'cutoff', 'CLV_fuel', 'CLV_nonfuel', 'Opportunity')]
 
 
-def clf_cols(df):
-    """The Opportunity classifier leaves out the x_ features, which only helped the regressors."""
-    return [c for c in feature_cols(df) if not c.startswith('x_')]
+def model_cols(df, extra=()):
+    """The v5 features plus the extra groups named in `extra`, in the snapshot's column order."""
+    return [c for c in feature_cols(df) if not c.startswith(EXTRA_PREFIXES) or c.startswith(extra)]
 
 
 def rmse(a, b):
     return float(np.sqrt(np.mean((np.asarray(a) - np.asarray(b)) ** 2)))
 
 
-def fit_predict(train, test, labels, n_iter=None, valid=None):
+def fit_predict(train, test, labels, n_iter=None, valid=None, version='v5'):
     """Fit the regression and Opportunity models; returns predictions and best iterations."""
-    X, Xt = train[feature_cols(train)], test[feature_cols(train)]
     preds, iters = {}, {}
 
     def n_est(key):
@@ -112,13 +101,15 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
     for target in ('CLV_fuel', 'CLV_nonfuel'):
         # Two-part model, since about 30% of targets are exactly zero: P(any spend) x expected value given
         # some spend. Beat a single regressor on all four folds for fuel (4-fold RMSE 0.5978 -> 0.5970).
+        cols = model_cols(train, REG_EXTRA[version][target])
+        X, Xt = train[cols], test[cols]
         y_t, pos = train[target], train[target] > 0
         any_key, pos_key = f'{target}_any', f'{target}_pos'
         clf = lgb.LGBMClassifier(**dict(REG_PARAMS, objective='binary', n_estimators=n_est(any_key)))
         reg = lgb.LGBMRegressor(**dict(REG_PARAMS, n_estimators=n_est(pos_key)))
         kw_clf, kw_reg = {}, {}
         if valid is not None:
-            Xv, yv = valid[feature_cols(train)], valid[target]
+            Xv, yv = valid[cols], valid[target]
             kw_clf = dict(eval_set=[(Xv, yv > 0)], callbacks=[lgb.early_stopping(200, verbose=False)])
             kw_reg = dict(eval_set=[(Xv[yv > 0], yv[yv > 0])], callbacks=[lgb.early_stopping(200, verbose=False)])
         clf.fit(X, pos, **kw_clf)
@@ -134,7 +125,7 @@ def fit_predict(train, test, labels, n_iter=None, valid=None):
 
 def fit_opportunity(train, test, labels, n_iter=None, valid=None):
     """Average the class probabilities of the CLF_CONFIGS classifiers; returns probabilities and iterations."""
-    cols = clf_cols(train)
+    cols = model_cols(train)
     X, Xt = train[cols], test[cols]
     index = {l: i for i, l in enumerate(labels)}
     proba = np.zeros((len(Xt), len(labels)))
@@ -174,6 +165,7 @@ def leaderboard_score(rmse_fuel, rmse_nonfuel, f1):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--no-submit', action='store_true')
+    ap.add_argument('--version', choices=sorted(REG_EXTRA), default='v5')
     args = ap.parse_args()
     config = json.loads((DATA / 'label_config.json').read_text())
     labels = config['opportunity_labels']
@@ -193,7 +185,7 @@ def main():
                 'CLV_nonfuel': val.nonfuel_prevq.clip(lower=0).pipe(np.log1p) / config['normalization']['CLV_nonfuel'],
                 'Opportunity': np.full(len(val), 'Stable')}
         t0 = time.time()
-        preds, iters = fit_predict(train, val, labels, valid=val)
+        preds, iters = fit_predict(train, val, labels, valid=val, version=args.version)
         iters_seen.append(iters)
         print(f'[val {vc}] train cutoffs {train_cs[0]}..{train_cs[-1]} ({len(train)} rows, {time.time() - t0:.0f}s)')
         print(f'  baseline (last quarter / Stable): {score(val, base)}')
@@ -207,15 +199,16 @@ def main():
     ids = pd.read_csv(DATA / 'test.csv', dtype=str).ID
     assert set(ids) == set(test.ID), 'test IDs differ from eligible customers at cutoff'
     t0 = time.time()
-    preds, _ = fit_predict(train, test, labels, n_iter=n_iter)
+    preds, _ = fit_predict(train, test, labels, n_iter=n_iter, version=args.version)
     print(f'Final fit on {len(train)} rows in {time.time() - t0:.0f}s')
     sub = pd.DataFrame({'ID': test.ID, 'CLV_fuel': preds['CLV_fuel'],
                         'CLV_nonfuel': preds['CLV_nonfuel'], 'Opportunity': preds['Opportunity']})
     sub = sub.set_index('ID').loc[ids].reset_index()
     out = ROOT / 'submissions'
     out.mkdir(exist_ok=True)
-    sub.to_csv(out / 'submission.csv', index=False)
-    print(f'Wrote {out / "submission.csv"} ({len(sub)} rows)  n_iter={n_iter}')
+    path = out / f'submission_{args.version}.csv'
+    sub.to_csv(path, index=False)
+    print(f'Wrote {path} ({len(sub)} rows)  n_iter={n_iter}')
     print(sub.Opportunity.value_counts(normalize=True).round(3).to_string())
 
 

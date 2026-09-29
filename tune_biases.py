@@ -1,12 +1,11 @@
-"""Compare rules for turning Opportunity probabilities into labels, for weighted F1.
+"""Tune the Opportunity class biases (CLASS_BIAS and ADOPTION_BIAS in train.py) for weighted F1.
 
 Trains the Opportunity classifiers on four monthly validation folds (cutoffs 2025-06-01 to 2025-09-01;
-each fold trains only on snapshots whose outcome window ends by the fold's cutoff), then scores each fold with:
-  1. argmax;
-  2. additive log-probability biases (one per large class, one shared by the adoption classes), tuned by
-     coordinate ascent on the other three folds: the rule used up to v5;
-  3. train.decide, which maximises the expected weighted F1 and needs no tuning: the rule used from v6.
-Usage: python compare_decisions.py   (about 15 minutes on a 4-core laptop)
+each fold trains only on snapshots whose outcome window ends by the fold's cutoff) and collects the
+validation probabilities. Then it:
+  1. estimates the benefit honestly: tunes biases on three folds, scores the fourth, and rotates;
+  2. tunes the final biases on all four folds and prints them for train.py.
+Usage: python tune_biases.py   (about 15 minutes on a 4-core laptop)
 """
 import json
 import time
@@ -62,28 +61,32 @@ def main():
 
     d = add_columns(T.label_rules.load_transactions(T.DATA / 'train.csv'), config)
     snaps = {c: T.snapshot(d, config, c) for c in T.TRAIN_CUTOFFS}
-    probas, truths = {}, {}
+    log_probas, truths = {}, {}
     for vc in FOLDS:
         t0 = time.time()
         train_cs = [c for c in T.TRAIN_CUTOFFS if pd.Timestamp(c) + pd.DateOffset(months=3) <= pd.Timestamp(vc)]
         train = pd.concat([snaps[c] for c in train_cs], ignore_index=True)
-        probas[vc], _ = T.fit_opportunity(train, snaps[vc], labels, valid=snaps[vc])
+        proba, _ = T.fit_opportunity(train, snaps[vc], labels, valid=snaps[vc])
+        log_probas[vc] = np.log(proba + 1e-9)
         truths[vc] = snaps[vc].Opportunity.map(index).to_numpy()
-        print(f'fold {vc}: trained in {time.time() - t0:.0f}s', flush=True)
+        f1 = weighted_f1(truths[vc], proba.argmax(1), k)
+        print(f'fold {vc}: argmax F1 {f1:.4f} ({time.time() - t0:.0f}s)', flush=True)
 
-    log_probas = {vc: np.log(p + 1e-9) for vc, p in probas.items()}
-    rows = []
+    print('\nHeld-out check, with biases tuned on the other three folds:')
+    before, after = [], []
     for vc in FOLDS:
         others = [f for f in FOLDS if f != vc]
         bias = tune([log_probas[f] for f in others], [truths[f] for f in others], groups, k)
-        expected = pd.Series(T.decide(probas[vc], labels)).map(index).to_numpy()
-        rows.append({'fold': vc, 'argmax': weighted_f1(truths[vc], probas[vc].argmax(1), k),
-                     'tuned biases': weighted_f1(truths[vc], (log_probas[vc] + bias).argmax(1), k),
-                     'expected F1': weighted_f1(truths[vc], expected, k)})
-    table = pd.DataFrame(rows).set_index('fold')
-    table.loc['mean'] = table.mean()
-    print('\nWeighted F1 per validation fold (biases tuned on the other three folds):')
-    print(table.round(4).to_string())
+        before.append(weighted_f1(truths[vc], log_probas[vc].argmax(1), k))
+        after.append(weighted_f1(truths[vc], (log_probas[vc] + bias).argmax(1), k))
+        print(f'  {vc}: F1 {before[-1]:.4f} -> {after[-1]:.4f}')
+    print(f'  mean:       F1 {np.mean(before):.4f} -> {np.mean(after):.4f}')
+
+    bias = tune(list(log_probas.values()), list(truths.values()), groups, k)
+    class_bias = {labels[g[0]]: round(float(bias[g[0]]), 1) for g in groups[:-1]}
+    print('\nBiases tuned on all four folds, for train.py:')
+    print('CLASS_BIAS =', {label: b for label, b in class_bias.items() if b != 0})
+    print('ADOPTION_BIAS =', round(float(bias[groups[-1][0]]), 1))
 
 
 if __name__ == '__main__':
