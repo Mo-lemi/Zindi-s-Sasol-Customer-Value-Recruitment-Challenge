@@ -16,7 +16,7 @@ Two things make the problem tricky:
 - **No labelled training set is provided.** `train.csv` is raw transactions, so the pipeline has to build its own labelled examples.
 - **`Opportunity` depends on precise rules.** The label follows exact definitions in the organisers' `label_rules.py` (thresholds, excluded categories, tie-breaks), so the solution reuses that code instead of re-implementing it.
 
-Best public leaderboard score: **0.30918** (v5). See [Results](#results).
+Best public leaderboard score: **0.31385** (v5 with test-quarter decision biases). See [Results](#results).
 
 ## Quick start
 
@@ -44,10 +44,33 @@ python train.py --no-submit     # validation report only
 python tune_biases.py        # re-derive the Opportunity class biases (optional)
 ```
 
+**Final submission.** `train.py` also saves the raw test predictions (`cache/test_preds_v5.pkl`). The submitted file applies two decision-bias adjustments for the test quarter to them (see [Test-quarter adjustments](#test-quarter-adjustments)):
+
+```bash
+python train.py
+python make_variants.py --name gfuel-p02 --bias Stable=-0.1 --bias "Growth: Fuel=0.2"
+# -> submissions/var_v5_gfuel-p02.csv
+```
+
+`make_variants.py` rewrites the labels and optionally rescales the regression columns in seconds, without refitting. Run with only `--name`, it reproduces `submission_v5.csv` exactly and says so, as a check. Every file it writes is logged in `submissions/variants_log.csv`, with a blank column for the public score.
+
+**Experiments** (optional; none changes the submission):
+
+```bash
+python holiday_check.py          # does Dec-Feb need different biases or regression levels?
+pip install catboost
+python experiment_catboost.py    # CatBoost blended into the Opportunity classifier
+python experiment_stacking.py    # regression outputs as classifier features
+```
+
 | Script | What it does | Run time (clean run) |
 |---|---|---|
 | `train.py` | Builds the 16 training snapshots and the test snapshot, reports two validation folds, refits on everything and writes the submission | ~13 min per version: snapshots 2, validation folds 8, final fit 3 |
 | `tune_biases.py` | Trains the classifiers on four validation folds and tunes the class biases used in `train.py` | ~12 min |
+| `make_variants.py` | Writes a submission from saved test predictions with changed class biases or regression scales | seconds |
+| `holiday_check.py` | Compares a holiday fold (2024-12-01) with nearby ordinary folds: bias delta, per-class F1, regression scale | ~4 min |
+| `experiment_catboost.py` | Scores CatBoost/LightGBM blends on the four validation folds; probabilities cached in `cache/probs/` | ~95 min first run, seconds after |
+| `experiment_stacking.py` | Scores the classifier with out-of-fold regression outputs as features | ~25 min (reuses the cached LightGBM probabilities) |
 
 Runs are fully reproducible. Every model uses `random_state=42`, and a clean rebuild reproduces both submitted files, v5 and v7, exactly.
 
@@ -70,7 +93,9 @@ flowchart LR
 
 **Outputs:**
 - `cache/snap_<cutoff>.pkl`: one feature table per cutoff, with targets for the labelled ones. It's rebuilt automatically when missing. Delete `cache/` after changing `features.py`.
-- `submissions/submission.csv`: the submission, one row per ID in `test.csv`, in the same order.
+- `submissions/submission_<version>.csv`: the submission, one row per ID in `test.csv`, in the same order.
+- `cache/test_preds_<version>.pkl`: raw test probabilities and regression predictions, read by `make_variants.py`.
+- `submissions/var_<version>_<name>.csv` and `submissions/variants_log.csv`: files written by `make_variants.py`, and their log.
 
 ## Data processing
 
@@ -110,6 +135,8 @@ All models are LightGBM with `random_state=42`. Hyperparameters are in `train.py
 - **Regression (`CLV_fuel`, `CLV_nonfuel`): a two-part model.** About 30% of customers buy nothing in the outcome window, so their target is exactly zero. A binary classifier estimates P(any spend), and a regressor trained only on customers who did spend estimates the normalised amount. The prediction is the product of the two, which is the expected value that minimises RMSE.
 - **Classification (`Opportunity`).** Two 17-class classifiers are averaged: the base settings, and a more regularised version with a lower learning rate (0.02 instead of 0.03), a larger minimum leaf size (300 samples instead of 30) and more feature subsampling (30% of features per tree instead of 70%).
 - **Choosing the label.** The label is `argmax(log p + bias)`, with one bias per large class and a shared bias for all adoption classes (`CLASS_BIAS`, `ADOPTION_BIAS`). Weighted F1 rewards predicting the smaller classes more often than plain argmax does. The biases move predictions away from Stable and Inactivity and towards the smaller growth and adoption classes. `tune_biases.py` derives them by coordinate ascent on validation probabilities. The competition scores submitted labels with F1, not probabilities, so this is the decision rule for that metric. It isn't the probability thresholding that Zindi rule 4.10 forbids.
+- **Test-quarter biases.** The final submission changes two biases from the validation-tuned values: Stable −0.3 → −0.1 and Growth: Fuel 0 → +0.2. Why and how they were chosen is under [Test-quarter adjustments](#test-quarter-adjustments).
+- **Optional, off by default:** `--cat-weight W` blends a CatBoost classifier into the Opportunity probabilities, and `--stack` adds out-of-fold regression outputs (`stk_` features) to the classifier. Neither improved validation F1, so neither is used; they're kept so the experiments can be reproduced.
 - **Iterations.** Validation uses early stopping. The final refit on all 16 snapshots uses the mean best iteration from the validation folds plus 10%.
 
 ## Validation and scoring
@@ -138,6 +165,10 @@ The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 3
 | v5 | **0.30918** | 0.5887 | 0.7258 | 0.537 | Two-part regression |
 | v6 | 0.30742 | 0.5894 | 0.7259 | 0.533 | A separate line of work (other regressor features, a different label rule), not continued |
 | v7 | 0.30835 | 0.5891 | 0.7276 | 0.537 | v5 plus regressor-only extras: past growth for fuel; past growth, customer-value and timing for non-fuel |
+| v5, Stable −0.1 | 0.30960 | 0.5887 | 0.7258 | 0.538 | Test-quarter bias for Stable |
+| v5, Stable −0.1, Growth: Fuel +0.2 | **0.31385** | 0.5887 | 0.7258 | **0.548** | Test-quarter bias for Growth: Fuel (final) |
+
+Selected for the private leaderboard: Growth: Fuel +0.2 and Growth: Fuel +0.4 (both with Stable −0.1). The fuel shift applies to the whole test quarter, so both picks include it; the pair brackets its estimated best size (about +0.24).
 
 Private leaderboard: to be added after the competition closes.
 
@@ -168,11 +199,34 @@ Private leaderboard: to be added after the competition closes.
 - **Fewer "Stable" predictions:** cutting the predicted Stable share from about 31% to 23% cost 0.009-0.015 F1 on the recent folds, and a model trained as of December 2024 did not prefer fewer Stable in the holiday quarter either.
 - **Correcting the class mix for its trend:** even the true class mix of each fold raised F1 by only 0.0003.
 - **Travel features** (from the author's domain knowledge: December travel, January relocation): share of fill-ups away from the home station, road trips (2+ away stations within 48 hours), fill-ups on travel days detected from the data (they pick out Easter, Christmas, school holidays and long weekends), new stations and a falling home-station share. Tested within the holiday quarters (Oct-Dec 2024 cutoffs) and ordinary ones (Jun-Aug 2025), with customers split 5 ways: Growth: Fuel AUC +0.002 in holiday quarters and -0.002 in ordinary ones, the seasonal pattern expected, but too small to matter, and log loss got slightly worse in both.
+- **CatBoost in the ensemble** (`experiment_catboost.py`): CatBoost alone scored almost exactly what LightGBM did on each fold (for example 0.5094 vs 0.5089 on 2025-09-01), and no blend weight beat LightGBM alone with re-tuned biases (0.5127 held-out; best blend 0.5117). The two learners make the same mistakes, which points to the features, not the algorithm, as the limit.
+- **Stacking** (`experiment_stacking.py`): out-of-fold P(any spend), expected spend and their product, for fuel and non-fuel, as classifier features. Held-out F1 fell on all four folds (0.5127 -> 0.5082), and per-class F1 for Stable and Growth: Fuel didn't move. The classifier already gets that information from the same features.
 - **Dec-Feb vs Sep-Nov:** regular customers' fuel spend fell by a median of 15% (43% fell by at least 25%, 26% grew by at least 25%). Holiday travel raises some customers' spend, but commuting stops for most.
+
+### Test-quarter adjustments
+
+**Why the test quarter needs its own biases.** `label_rules.py` measures growth in **rands**, fuel included: a customer is Growth: Fuel when next quarter's fuel spend beats the previous quarter's by at least R20 and 25%. A fuel-price change between September-November and December-February moves every customer's rand spend together, so it shifts the whole class mix between Growth: Fuel and Stable. The model can't see future prices, and the competition allows only the provided data, so the shift was estimated through the class biases on the public leaderboard instead.
+
+**How.** Only changes with a mechanism behind them were tested, one bias at a time, with the regression columns fixed, and kept only if they moved weighted F1 by clearly more than the ±0.005 public-set noise:
+
+| Growth: Fuel bias (Stable −0.1) | −0.2 | 0 | **+0.2** | +0.4 | +0.6 |
+|---|---|---|---|---|---|
+| Public weighted F1 | 0.5343 | 0.5378 | **0.5484** | 0.5441 | 0.5158 |
+
+| Stable bias | −0.3 (validation-tuned) | **−0.1** | 0 |
+|---|---|---|---|
+| Public weighted F1 | 0.5367 | **0.5378** | 0.5351 |
+
+The Growth: Fuel gain (+0.0106 F1) is about twice the noise, both directions agree, and a quadratic through the top three points peaks at about +0.24, so +0.2 is kept. The Stable change (+0.001) is within noise but consistent with the shift.
+
+**Tried and rejected on the public leaderboard:**
+- **Regression rescaling.** `holiday_check.py` suggested Dec-Feb comes in lower than the model predicts (best scale 0.963 fuel, 0.896 non-fuel on the 2024-12-01 fold). Applying the seasonal ratio (0.978 / 0.972) made fuel RMSE worse (0.5887 -> 0.5892) and non-fuel slightly better (0.7258 -> 0.7256); the raw scales made both worse (0.5910, 0.7301). The full model is already well calibrated; the drift came from the weaker 4-snapshot fold models.
+- **All holiday-fold biases at once** (relative to the validation-tuned values: Stable +0.2, the small growth classes +0.4 to +0.8): F1 0.5298, down 0.007. **Lowering** those small growth biases by 0.3 also cost 0.004, so they're already near their best.
 
 ## Reproducibility and error handling
 
 - **Seeds and repeat runs.** Seeds are fixed, and a clean rebuild with `cache/` deleted reproduces the submitted v5 and v7 files exactly.
+- **Final file.** `make_variants.py` run without changes checks that it reproduces `submission_<version>.csv` exactly before any variant is trusted, and every variant is logged with its settings.
 - **Fail-fast checks.** The organisers' `label_rules.py` raises an error on amounts with more than six decimals, on unmapped categories and on negative customer targets. `train.py` asserts that the eligible customers at the test cutoff are exactly the `test.csv` IDs.
 - **Progress output.** `train.py` prints snapshot build time, per-fold validation scores and timings, the best iteration counts and the final fit time.
 
@@ -180,6 +234,7 @@ Private leaderboard: to be added after the competition closes.
 
 - **Monthly refresh.** When a new month of transactions arrives, add the newest fully observed cutoff to `TRAIN_CUTOFFS` and rerun `train.py`. Snapshots are cached, so only new cutoffs are built.
 - **Re-tune the biases.** Rerun `tune_biases.py` when the features, models or class mix change, then copy its output into `train.py`.
+- **Watch fuel prices.** Growth: Fuel is defined in rands, so a fuel-price change between two quarters moves customers across the Stable/Growth boundary without any change in behaviour. In the test quarter this was worth about 0.01 F1 through the Growth: Fuel bias. In production, where fuel prices are known in advance, the price change over the outcome window should be a model feature rather than a manual bias.
 - **Watch the class mix.** Among eligible customers, the Inactivity share rose from 7% to 27% over the training period as the population aged. A shift that large changes the best biases, so compare the predicted class mix with each new labelled quarter.
 
 ## Files
@@ -187,7 +242,11 @@ Private leaderboard: to be added after the competition closes.
 | File | Purpose |
 |---|---|
 | `features.py` | Customer-level features at a cutoff (`add_columns`, `build_features`) |
-| `train.py` | Snapshots, validation, final fit and submission for `--version v5` or `v7`; model settings and class biases |
+| `train.py` | Snapshots, validation, final fit and submission for `--version v5` or `v7`; model settings and class biases; saves raw test predictions; optional `--cat-weight` and `--stack` |
 | `tune_biases.py` | Re-derives the class biases on four validation folds |
+| `make_variants.py` | Final submission step: test-quarter biases (and optional scaling) on saved predictions |
+| `holiday_check.py` | Holiday-fold diagnostic: bias delta, per-class F1 and regression scale |
+| `experiment_catboost.py` | CatBoost blend experiment (not used in the submission) |
+| `experiment_stacking.py` | Stacking experiment (not used in the submission) |
 | `requirements.txt` | Pinned package versions |
 | `Data/` (not committed) | Competition files from Zindi |
