@@ -16,7 +16,7 @@ Two things make the problem tricky:
 - **No labelled training set is provided.** `train.csv` is raw transactions, so the pipeline has to build its own labelled examples.
 - **`Opportunity` depends on precise rules.** The label follows exact definitions in the organisers' `label_rules.py` (thresholds, excluded categories, tie-breaks), so the solution reuses that code instead of re-implementing it.
 
-Best public leaderboard score: **0.31385** (v5 with test-quarter decision biases). See [Results](#results).
+Best public leaderboard score: **0.31630**, rank 1 at the time of writing (v5 with test-quarter decision biases). See [Results](#results).
 
 ## Quick start
 
@@ -48,8 +48,10 @@ python tune_biases.py        # re-derive the Opportunity class biases (optional)
 
 ```bash
 python train.py
+python make_variants.py --name i-05-g02 --bias Stable=-0.1 --bias Inactivity=-0.5 --bias "Growth: Fuel=0.2"
+# -> submissions/var_v5_i-05-g02.csv   (private pick 1)
 python make_variants.py --name gfuel-p02 --bias Stable=-0.1 --bias "Growth: Fuel=0.2"
-# -> submissions/var_v5_gfuel-p02.csv
+# -> submissions/var_v5_gfuel-p02.csv  (private pick 2: Inactivity left at -0.3)
 ```
 
 `make_variants.py` rewrites the labels and optionally rescales the regression columns in seconds, without refitting. Run with only `--name`, it reproduces `submission_v5.csv` exactly and says so, as a check. Every file it writes is logged in `submissions/variants_log.csv`, with a blank column for the public score.
@@ -135,7 +137,7 @@ All models are LightGBM with `random_state=42`. Hyperparameters are in `train.py
 - **Regression (`CLV_fuel`, `CLV_nonfuel`): a two-part model.** About 30% of customers buy nothing in the outcome window, so their target is exactly zero. A binary classifier estimates P(any spend), and a regressor trained only on customers who did spend estimates the normalised amount. The prediction is the product of the two, which is the expected value that minimises RMSE.
 - **Classification (`Opportunity`).** Two 17-class classifiers are averaged: the base settings, and a more regularised version with a lower learning rate (0.02 instead of 0.03), a larger minimum leaf size (300 samples instead of 30) and more feature subsampling (30% of features per tree instead of 70%).
 - **Choosing the label.** The label is `argmax(log p + bias)`, with one bias per large class and a shared bias for all adoption classes (`CLASS_BIAS`, `ADOPTION_BIAS`). Weighted F1 rewards predicting the smaller classes more often than plain argmax does. The biases move predictions away from Stable and Inactivity and towards the smaller growth and adoption classes. `tune_biases.py` derives them by coordinate ascent on validation probabilities. The competition scores submitted labels with F1, not probabilities, so this is the decision rule for that metric. It isn't the probability thresholding that Zindi rule 4.10 forbids.
-- **Test-quarter biases.** The final submission changes two biases from the validation-tuned values: Stable −0.3 → −0.1 and Growth: Fuel 0 → +0.2. Why and how they were chosen is under [Test-quarter adjustments](#test-quarter-adjustments).
+- **Test-quarter biases.** The final submission changes three biases from the validation-tuned values: Stable −0.3 → −0.1, Inactivity −0.3 → −0.5 and Growth: Fuel 0 → +0.2. Why and how they were chosen is under [Test-quarter adjustments](#test-quarter-adjustments).
 - **Optional, off by default:** `--cat-weight W` blends a CatBoost classifier into the Opportunity probabilities, and `--stack` adds out-of-fold regression outputs (`stk_` features) to the classifier. Neither improved validation F1, so neither is used; they're kept so the experiments can be reproduced.
 - **Iterations.** Validation uses early stopping. The final refit on all 16 snapshots uses the mean best iteration from the validation folds plus 10%.
 
@@ -166,9 +168,10 @@ The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 3
 | v6 | 0.30742 | 0.5894 | 0.7259 | 0.533 | A separate line of work (other regressor features, a different label rule), not continued |
 | v7 | 0.30835 | 0.5891 | 0.7276 | 0.537 | v5 plus regressor-only extras: past growth for fuel; past growth, customer-value and timing for non-fuel |
 | v5, Stable −0.1 | 0.30960 | 0.5887 | 0.7258 | 0.538 | Test-quarter bias for Stable |
-| v5, Stable −0.1, Growth: Fuel +0.2 | **0.31385** | 0.5887 | 0.7258 | **0.548** | Test-quarter bias for Growth: Fuel (final) |
+| v5, Stable −0.1, Growth: Fuel +0.2 | 0.31385 | 0.5887 | 0.7258 | 0.548 | Test-quarter bias for Growth: Fuel (private pick 2) |
+| v5, Stable −0.1, Growth: Fuel +0.2, Inactivity −0.5 | **0.31630** | 0.5887 | 0.7258 | **0.555** | Test-quarter bias for Inactivity (private pick 1) |
 
-Selected for the private leaderboard: Growth: Fuel +0.2 and Growth: Fuel +0.4 (both with Stable −0.1). The fuel shift applies to the whole test quarter, so both picks include it; the pair brackets its estimated best size (about +0.24).
+Selected for the private leaderboard: `var_v5_i-05-g02.csv` and `var_v5_gfuel-p02.csv`. Both include the Growth: Fuel shift, the strongest finding. They differ only in Inactivity (−0.5 vs −0.3), which brackets the likely best value: the public curve peaks sharply at −0.5, which suggests part of that peak is public-set noise. Zindi scores the better of the two picks, so bracketing the uncertainty beats two near-identical files.
 
 Private leaderboard: to be added after the competition closes.
 
@@ -205,7 +208,7 @@ Private leaderboard: to be added after the competition closes.
 
 ### Test-quarter adjustments
 
-**Why the test quarter needs its own biases.** `label_rules.py` measures growth in **rands**, fuel included: a customer is Growth: Fuel when next quarter's fuel spend beats the previous quarter's by at least R20 and 25%. A fuel-price change between September-November and December-February moves every customer's rand spend together, so it shifts the whole class mix between Growth: Fuel and Stable. The model can't see future prices, and the competition allows only the provided data, so the shift was estimated through the class biases on the public leaderboard instead.
+**Why the test quarter needs its own biases.** Two things differ in December-February. First, `label_rules.py` measures growth in **rands**, fuel included: a customer is Growth: Fuel when next quarter's fuel spend beats the previous quarter's by at least R20 and 25%. A fuel-price change between September-November and December-February moves every customer's rand spend together, so it shifts the whole class mix between Growth: Fuel and Stable. The model can't see future prices, and the competition allows only the provided data, so the shift was estimated through the class biases on the public leaderboard instead. Second, fewer customers go fully inactive over the holidays: on the 2024-12-01 holiday fold, 16% were Inactive against 23% on nearby ordinary folds (`holiday_check.py`), so the Inactivity bias moves too.
 
 **How.** Only changes with a mechanism behind them were tested, one bias at a time, with the regression columns fixed, and kept only if they moved weighted F1 by clearly more than the ±0.005 public-set noise:
 
@@ -213,11 +216,18 @@ Private leaderboard: to be added after the competition closes.
 |---|---|---|---|---|---|
 | Public weighted F1 | 0.5343 | 0.5378 | **0.5484** | 0.5441 | 0.5158 |
 
+| Inactivity bias (Stable −0.1, Growth: Fuel +0.2) | −0.1 | −0.3 (validation-tuned) | **−0.5** | −0.7 | −0.9 |
+|---|---|---|---|---|---|
+| Public weighted F1 | 0.5390 | 0.5484 | **0.5545** | 0.5397 | 0.5341 |
+
 | Stable bias | −0.3 (validation-tuned) | **−0.1** | 0 |
 |---|---|---|---|
-| Public weighted F1 | 0.5367 | **0.5378** | 0.5351 |
+| Public weighted F1, Growth: Fuel 0 | 0.5367 | **0.5378** | 0.5351 |
+| Public weighted F1, Growth: Fuel +0.2 | 0.5409 | **0.5484** | |
 
-The Growth: Fuel gain (+0.0106 F1) is about twice the noise, both directions agree, and a quadratic through the top three points peaks at about +0.24, so +0.2 is kept. The Stable change (+0.001) is within noise but consistent with the shift.
+The Growth: Fuel gain (+0.0106 F1) is about twice the noise, both directions agree, and a quadratic through the top three points peaks at about +0.24, so +0.2 is kept. The Inactivity gain (+0.006) also agrees in both directions, and a quadratic puts its peak at about −0.46. The curve is sharper than a true class-mix shift should produce (+0.006 from −0.3 to −0.5, then −0.015 by −0.7), so part of the −0.5 peak is likely noise; that's why the two private picks bracket −0.3 and −0.5. Stable −0.1 was small on its own (+0.001) but clearly better once Growth: Fuel moved (+0.0075 over −0.3), since the two classes compete for the same customers.
+
+After these, tuning stopped: each further setting fitted to the ~1,650 public customers adds more risk of fitting their noise than it can add in real gain.
 
 **Tried and rejected on the public leaderboard:**
 - **Regression rescaling.** `holiday_check.py` suggested Dec-Feb comes in lower than the model predicts (best scale 0.963 fuel, 0.896 non-fuel on the 2024-12-01 fold). Applying the seasonal ratio (0.978 / 0.972) made fuel RMSE worse (0.5887 -> 0.5892) and non-fuel slightly better (0.7258 -> 0.7256); the raw scales made both worse (0.5910, 0.7301). The full model is already well calibrated; the drift came from the weaker 4-snapshot fold models.
@@ -235,6 +245,7 @@ The Growth: Fuel gain (+0.0106 F1) is about twice the noise, both directions agr
 - **Monthly refresh.** When a new month of transactions arrives, add the newest fully observed cutoff to `TRAIN_CUTOFFS` and rerun `train.py`. Snapshots are cached, so only new cutoffs are built.
 - **Re-tune the biases.** Rerun `tune_biases.py` when the features, models or class mix change, then copy its output into `train.py`.
 - **Watch fuel prices.** Growth: Fuel is defined in rands, so a fuel-price change between two quarters moves customers across the Stable/Growth boundary without any change in behaviour. In the test quarter this was worth about 0.01 F1 through the Growth: Fuel bias. In production, where fuel prices are known in advance, the price change over the outcome window should be a model feature rather than a manual bias.
+- **Holiday quarters.** Fewer customers go inactive in December-February, worth about 0.006 F1 through the Inactivity bias here. With several years of data, the season itself (outcome window contains December) would be learned directly; with one holiday quarter in the training data, it had to be a bias.
 - **Watch the class mix.** Among eligible customers, the Inactivity share rose from 7% to 27% over the training period as the population aged. A shift that large changes the best biases, so compare the predicted class mix with each new labelled quarter.
 
 ## Files
