@@ -5,7 +5,7 @@ each fold trains only on snapshots whose outcome window ends by the fold's cutof
 validation probabilities. Then it:
   1. estimates the benefit honestly: tunes biases on three folds, scores the fourth, and rotates;
   2. tunes the final biases on all four folds and prints them for train.py.
-Usage: python tune_biases.py   (about 15 minutes on a 4-core laptop)
+Usage: python tune_biases.py   (about 12 minutes on a 4-core laptop)
 """
 import json
 import time

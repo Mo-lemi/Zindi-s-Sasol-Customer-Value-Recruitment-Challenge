@@ -7,7 +7,7 @@ trains the current LightGBM pair and a CatBoost classifier, then scores blends o
 Fold probabilities are cached in cache/probs/, so a rerun only redoes the (fast) blending.
 
 Needs the snapshot cache from `python train.py`, and `pip install catboost`.
-Usage: python experiment_catboost.py            (roughly 30-60 min the first time, seconds after)
+Usage: python experiment_catboost.py            (about 95 min the first time, seconds after)
 """
 import json
 import time

@@ -5,7 +5,6 @@ from scipy.optimize import minimize
 from scipy.special import betaln, gammaln
 
 SCALE = 1_000_000  # label_rules stores _quantity/_amount as integers scaled by 1e6
-EXCLUDED = {'Value added services', 'Print media', 'Carrier Bags'}
 
 
 def add_columns(d, config):

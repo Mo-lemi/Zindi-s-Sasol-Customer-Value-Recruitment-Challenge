@@ -3,6 +3,10 @@
 Needs cache/test_preds_<version>.pkl (written by `python train.py`). With no options it reproduces
 submissions/submission_<version>.csv exactly, which is checked.
 
+Final submission (the two private-leaderboard picks):
+  python make_variants.py --pick 1    # -> var_v5_i-05-g02.csv:  Stable -0.1, Inactivity -0.5, Growth: Fuel +0.2
+  python make_variants.py --pick 2    # -> var_v5_gfuel-p02.csv: Stable -0.1, Growth: Fuel +0.2
+
 Examples:
   python make_variants.py --name base                             # sanity check: identical to v5
   python make_variants.py --name inact0   --bias Inactivity=0
@@ -26,6 +30,11 @@ import pandas as pd
 
 import train as T
 
+# Test-quarter biases of the two private-leaderboard picks. Stable -0.1 is backed by the holiday fold in
+# holiday_check.py; Growth: Fuel +0.2 and Inactivity -0.5 were chosen on the public leaderboard (README).
+PICKS = {'1': ('i-05-g02', ['Stable=-0.1', 'Inactivity=-0.5', 'Growth: Fuel=0.2']),
+         '2': ('gfuel-p02', ['Stable=-0.1', 'Growth: Fuel=0.2'])}
+
 
 def resolve(key, labels):
     if key.lower() == 'adoption':
@@ -40,7 +49,8 @@ def resolve(key, labels):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--name', required=True)
+    ap.add_argument('--name')
+    ap.add_argument('--pick', choices=sorted(PICKS), help='write a final private-leaderboard pick')
     ap.add_argument('--version', default='v5')
     ap.add_argument('--bias', action='append', default=[], metavar='LABEL=VALUE')
     ap.add_argument('--holiday', action='store_true', help='start from holiday_check suggested biases')
@@ -48,6 +58,11 @@ def main():
     ap.add_argument('--nonfuel-scale', type=float, default=1.0)
     ap.add_argument('--holiday-scale', action='store_true', help='multiply by holiday_check scale ratios')
     args = ap.parse_args()
+    if args.pick:
+        args.name, pick_bias = PICKS[args.pick]
+        args.bias = pick_bias + args.bias
+    elif not args.name:
+        ap.error('--name or --pick is required')
 
     saved = pd.read_pickle(T.CACHE / f'test_preds_{args.version}.pkl')
     labels = saved['labels']
