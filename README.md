@@ -66,6 +66,8 @@ pip install catboost
 python experiment_catboost.py    # CatBoost blended into the Opportunity classifier
 python experiment_stacking.py    # regression outputs as classifier features
 python experiment_classifier.py  # a higher-capacity third classifier in the Opportunity ensemble
+python experiment_nonfuel.py     # non-fuel variants on the ordinary folds and the holiday fold
+python experiment_nonfuel.py --final st_site   # test-set probe: pick 1 with only CLV_nonfuel replaced
 ```
 
 | Script | What it does | Run time (clean run) |
@@ -77,6 +79,7 @@ python experiment_classifier.py  # a higher-capacity third classifier in the Opp
 | `experiment_catboost.py` | Scores CatBoost/LightGBM blends on the four validation folds; probabilities cached in `cache/probs/` | ~95 min first run, seconds after |
 | `experiment_stacking.py` | Scores the classifier with out-of-fold regression outputs as features | ~25 min (reuses the cached LightGBM probabilities) |
 | `experiment_classifier.py` | Scores the two-classifier ensemble with a third, higher-capacity classifier added (needs the snapshot cache) | not timed |
+| `experiment_nonfuel.py` | Scores non-fuel variants on the four ordinary folds and the 2024-12-01 holiday fold, with bootstrap standard errors; predictions cached in `cache/nonfuel/`. `--final VARIANT` writes a probe file | ~1-1.5 min per variant first run, seconds after; `--final` ~2 min |
 
 Runs are reproducible on the same machine. Every model uses `random_state=42`, and a clean rebuild reproduces `submission_v5.csv` and `submission_v7.csv` exactly, and therefore both private-leaderboard picks, since `make_variants.py` is deterministic given `cache/test_preds_v5.pkl`.
 
@@ -104,6 +107,7 @@ flowchart LR
 - `submissions/submission_<version>.csv`: the submission, one row per ID in `test.csv`, in the same order.
 - `cache/test_preds_<version>.pkl`: raw test probabilities and regression predictions, read by `make_variants.py`.
 - `submissions/var_<version>_<name>.csv` and `submissions/variants_log.csv`: files written by `make_variants.py`, and their log.
+- `cache/nonfuel/` and `submissions/probe_nf_<variant>.csv`: cached fold predictions and store features, and probe files, from `experiment_nonfuel.py`.
 
 ## Data processing
 
@@ -176,6 +180,7 @@ The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 3
 | v5, Stable −0.1 | 0.30960 | 0.5887 | 0.7258 | 0.538 | Test-quarter bias for Stable |
 | v5, Stable −0.1, Growth: Fuel +0.2 | 0.31385 | 0.5887 | 0.7258 | 0.548 | Test-quarter bias for Growth: Fuel (private pick 2) |
 | v5, Stable −0.1, Growth: Fuel +0.2, Inactivity −0.5 | **0.31630** | 0.5887 | 0.7258 | **0.555** | Test-quarter bias for Inactivity (private pick 1) |
+| Pick 1 with `st_site` non-fuel (probe) | 0.31671 | 0.5887 | 0.7247 | 0.555 | Store-behaviour features for non-fuel only; missed the pre-set bar, not selected (see below) |
 
 Selected for the private leaderboard: `var_v5_i-05-g02.csv` and `var_v5_gfuel-p02.csv`. Both include the Growth: Fuel shift, the strongest finding. They differ only in Inactivity (−0.5 vs −0.3), which brackets the likely best value: the public curve peaks sharply at −0.5, which suggests part of that peak is public-set noise. Zindi scores the better of the two picks, so bracketing the uncertainty beats two near-identical files.
 
@@ -210,6 +215,10 @@ Private leaderboard: to be added after the competition closes.
 - **Travel features** (from the author's domain knowledge: December travel, January relocation): share of fill-ups away from the home station, road trips (2+ away stations within 48 hours), fill-ups on travel days detected from the data (they pick out Easter, Christmas, school holidays and long weekends), new stations and a falling home-station share. Tested within the holiday quarters (Oct-Dec 2024 cutoffs) and ordinary ones (Jun-Aug 2025), with customers split 5 ways: Growth: Fuel AUC +0.002 in holiday quarters and -0.002 in ordinary ones, the seasonal pattern expected, but too small to matter, and log loss got slightly worse in both.
 - **CatBoost in the ensemble** (`experiment_catboost.py`): CatBoost alone scored almost exactly what LightGBM did on each fold (for example 0.5094 vs 0.5089 on 2025-09-01), and no blend weight beat LightGBM alone with re-tuned biases (0.5127 held-out; best blend 0.5117). The two learners make the same mistakes, which points to the features, not the algorithm, as the limit.
 - **Stacking** (`experiment_stacking.py`): out-of-fold P(any spend), expected spend and their product, for fuel and non-fuel, as classifier features. Held-out F1 fell on all four folds (0.5127 -> 0.5082), and per-class F1 for Stable and Growth: Fuel didn't move. The classifier already gets that information from the same features.
+- **Non-fuel investigation** (`experiment_nonfuel.py`). Three competitors were about 0.004 better on public non-fuel RMSE, so non-fuel was re-examined with a stricter gate: a change had to beat v5 on the ordinary folds (2025-06-01 to 2025-09-01) and on the 2024-12-01 holiday fold. The holiday fold rates v7 worse (+0.0031), as the public leaderboard did, while the ordinary folds rate it better; adding v7's groups one at a time puts the blame on `bg_` (+0.0034 on the holiday fold).
+  - **Model settings, structure and drift:** non-fuel-specific LightGBM settings, a single regressor instead of the two-part model, a blend of the two, down-weighting older snapshots and training on recent snapshots only all changed RMSE by 0.0007 or less. The holiday fold's over-prediction (mean residual about −0.13) comes mostly from population ageing: store spend fell through 2024 and flattened in 2025.
+  - **New store-behaviour features:** `st_` (the customer's store attach rate on fuel visits, store share of baskets, spend per store visit, months and weeks with a store visit) and `site_` (how store-oriented the customer's main site is across all its customers). Together they cut non-fuel RMSE by 0.0019 on the ordinary folds but were 0.0010 worse on the holiday fold (within its noise, and that fold has at most 5.5 months of history for year-long features).
+  - **Public probe:** the decision rule was fixed before submitting: adopt the new non-fuel column only if its public non-fuel RMSE reached 0.7242 or lower (v5's 0.7258 minus the 0.0016 noise). `probe_nf_st_site.csv` scored 0.7247: better than v5 by 0.0011, but within noise, so the selected picks keep v5's non-fuel. The fitting path was checked first: run for v5, it reproduces `submission_v5.csv`'s non-fuel column exactly.
 - **Dec-Feb vs Sep-Nov:** regular customers' fuel spend fell by a median of 15% (43% fell by at least 25%, 26% grew by at least 25%). Holiday travel raises some customers' spend, but commuting stops for most.
 
 ### Test-quarter adjustments
@@ -278,5 +287,6 @@ After these, tuning stopped: each further setting fitted to the ~1,650 public cu
 | `experiment_catboost.py` | CatBoost blend experiment (not used in the submission) |
 | `experiment_stacking.py` | Stacking experiment (not used in the submission) |
 | `experiment_classifier.py` | Higher-capacity classifier experiment (not used in the submission) |
+| `experiment_nonfuel.py` | Non-fuel investigation and probe file (not used in the selected picks) |
 | `requirements.txt` | Pinned package versions |
 | `Data/` (not committed) | Competition files from Zindi |
