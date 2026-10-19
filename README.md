@@ -16,7 +16,7 @@ Two things make the problem tricky:
 - **No labelled training set is provided.** `train.csv` is raw transactions, so the pipeline has to build its own labelled examples.
 - **`Opportunity` depends on precise rules.** The label follows exact definitions in the organisers' `label_rules.py` (thresholds, excluded categories, tie-breaks), so the solution reuses that code instead of re-implementing it.
 
-Best public leaderboard score: **0.31630**, rank 1 at the time of writing (v5 with test-quarter decision biases). See [Results](#results).
+Final result: **private leaderboard rank 59**, private score 0.30839 (private pick 2). The best public score was 0.31630 (pick 1), rank 1 at one point. The bias choices tuned on the public leaderboard didn't carry over to the private set; see [Results](#results) and [Lessons from the private leaderboard](#lessons-from-the-private-leaderboard).
 
 ## Quick start
 
@@ -167,24 +167,44 @@ The `x_max` values were inferred from leaderboard sub-scores (Zindi discussion 3
 
 ## Results
 
-| Version | Public score | RMSE fuel | RMSE non-fuel | Weighted F1 | Change |
-|---|---|---|---|---|---|
-| Baseline | 0.024 | 0.691 | 0.930 | 0.113 | Repeat last quarter, predict "Stable" (validation, 2025-09-01) |
-| v1 | 0.29996 | 0.593 | 0.727 | 0.519 | Snapshot pipeline, LightGBM |
-| v2 | 0.29969 | 0.590 | 0.727 | 0.516 | Quarter-over-quarter, regularity and same-season features; regularised regressor |
-| v3 | 0.30476 | 0.590 | 0.727 | 0.528 | Class biases for the `Opportunity` decision |
-| v4 | 0.30840 | 0.589 | 0.727 | 0.537 | Growth-rule features; two averaged classifiers |
-| v5 | **0.30918** | 0.5887 | 0.7258 | 0.537 | Two-part regression |
-| v6 | 0.30742 | 0.5894 | 0.7259 | 0.533 | A separate line of work (other regressor features, a different label rule), not continued |
-| v7 | 0.30835 | 0.5891 | 0.7276 | 0.537 | v5 plus regressor-only extras: past growth for fuel; past growth, customer-value and timing for non-fuel |
-| v5, Stable −0.1 | 0.30960 | 0.5887 | 0.7258 | 0.538 | Test-quarter bias for Stable |
-| v5, Stable −0.1, Growth: Fuel +0.2 | 0.31385 | 0.5887 | 0.7258 | 0.548 | Test-quarter bias for Growth: Fuel (private pick 2) |
-| v5, Stable −0.1, Growth: Fuel +0.2, Inactivity −0.5 | **0.31630** | 0.5887 | 0.7258 | **0.555** | Test-quarter bias for Inactivity (private pick 1) |
-| Pick 1 with `st_site` non-fuel (probe) | 0.31671 | 0.5887 | 0.7247 | 0.555 | Store-behaviour features for non-fuel only; missed the pre-set bar, not selected (see below) |
+Public RMSEs and F1 are the public leaderboard's sub-scores. Private scores were revealed after the competition closed.
 
-Selected for the private leaderboard: `var_v5_i-05-g02.csv` and `var_v5_gfuel-p02.csv`. Both include the Growth: Fuel shift, the strongest finding. They differ only in Inactivity (−0.5 vs −0.3), which brackets the likely best value: the public curve peaks sharply at −0.5, which suggests part of that peak is public-set noise. Zindi scores the better of the two picks, so bracketing the uncertainty beats two near-identical files.
+| Version | Public score | Private score | RMSE fuel | RMSE non-fuel | Weighted F1 | Change |
+|---|---|---|---|---|---|---|
+| Baseline | 0.024 | | 0.691 | 0.930 | 0.113 | Repeat last quarter, predict "Stable" (validation, 2025-09-01) |
+| v1 | 0.29996 | 0.30647 | 0.593 | 0.727 | 0.519 | Snapshot pipeline, LightGBM |
+| v2 | 0.29969 | 0.30915 | 0.590 | 0.727 | 0.516 | Quarter-over-quarter, regularity and same-season features; regularised regressor |
+| v3 | 0.30476 | **0.30976** | 0.590 | 0.727 | 0.528 | Class biases for the `Opportunity` decision |
+| v4 | 0.30840 | 0.30577 | 0.589 | 0.727 | 0.537 | Growth-rule features; two averaged classifiers |
+| v5 | **0.30918** | 0.30639 | 0.5887 | 0.7258 | 0.537 | Two-part regression |
+| v6 | 0.30742 | 0.30964 | 0.5894 | 0.7259 | 0.533 | A separate line of work (other regressor features, a different label rule), not continued |
+| v7 | 0.30835 | 0.30648 | 0.5891 | 0.7276 | 0.537 | v5 plus regressor-only extras: past growth for fuel; past growth, customer-value and timing for non-fuel |
+| v5, Stable −0.1 | 0.30960 | 0.30916 | 0.5887 | 0.7258 | 0.538 | Test-quarter bias for Stable |
+| v5, Stable −0.1, Growth: Fuel +0.2 | 0.31385 | 0.30839 | 0.5887 | 0.7258 | 0.548 | Test-quarter bias for Growth: Fuel (private pick 2) |
+| v5, Stable −0.1, Growth: Fuel +0.2, Inactivity −0.5 | **0.31630** | 0.30706 | 0.5887 | 0.7258 | **0.555** | Test-quarter bias for Inactivity (private pick 1) |
+| Pick 1 with `st_site` non-fuel (probe) | 0.31671 | 0.30819 | 0.5887 | 0.7247 | 0.555 | Store-behaviour features for non-fuel only; missed the pre-set bar, not selected (see below) |
 
-Private leaderboard: to be added after the competition closes.
+Selected for the private leaderboard: `var_v5_i-05-g02.csv` and `var_v5_gfuel-p02.csv`. Both include the Growth: Fuel shift, the strongest public-leaderboard finding (the private leaderboard didn't confirm it). They differ only in Inactivity (−0.5 vs −0.3), which brackets the likely best value: the public curve peaks sharply at −0.5, which suggests part of that peak is public-set noise. Zindi scores the better of the two picks, so bracketing the uncertainty beats two near-identical files.
+
+Private leaderboard: rank 59 with 0.30839 (pick 2; pick 1 scored 0.30706). The winner scored 0.31556 and 3rd place 0.31457. Of the submitted files, the best private score was v3's 0.30976 among model versions and `var_v5_stable00.csv`'s 0.31029 among the bias variants (v5 with Stable 0; public 0.30852).
+
+### Lessons from the private leaderboard
+
+All of the files below share v5's regression columns; only the `Opportunity` labels differ. The private set (about 3,840 customers) is a better guide than the public one (about 1,650):
+
+| Bias tested | Values | Public score | Private score | Best on private |
+|---|---|---|---|---|
+| Stable (Growth: Fuel 0) | −0.3 / −0.1 / 0 | 0.30918 / 0.30960 / 0.30852 | 0.30639 / 0.30916 / **0.31029** | 0 (public preferred −0.1) |
+| Growth: Fuel (Stable −0.1) | −0.2 / 0 / +0.2 / +0.4 / +0.6 | 0.30819 / 0.30960 / 0.31385 / 0.31212 / 0.30082 | 0.30912 / **0.30916** / 0.30839 / 0.30477 / 0.29730 | 0 (public preferred +0.2) |
+| Inactivity (Stable −0.1, Growth: Fuel +0.2) | −0.1 / −0.3 / −0.5 / −0.7 / −0.9 | 0.31011 / 0.31385 / 0.31630 / 0.31038 / 0.30815 | 0.30702 / **0.30839** / 0.30706 / 0.30480 / 0.30099 | −0.3, the validation-tuned value (public preferred −0.5) |
+| Growth-class biases (Stable −0.1) | as tuned / lowered by 0.3 / holiday-fold values | 0.30960 / 0.30806 / 0.30641 | 0.30916 / **0.31013** / 0.30685 | lowered (public preferred as tuned) |
+
+- **The public leaderboard pointed the wrong way on every bias it was used to choose.** The private optimum was the validation-tuned value or a value that predicts the large classes more often. Fitting about 16 probes to 1,650 customers fitted their noise. The fuel-price hypothesis behind Growth: Fuel +0.2 got no support.
+- **The training-data signal was right, and too cautious.** `holiday_check.py` suggested raising Stable by 0.2 (to −0.1); the private set preferred raising it by 0.3 (to 0). A pick that used only training-data evidence (`var_v5_stable-01.csv`, private 0.30916) would have beaten both selected picks.
+- **The store-behaviour features were real.** `probe_nf_st_site.csv` scored 0.30819 on private against pick 1's 0.30706, a gain of 0.0011 (larger than its public gain of 0.0004). The pre-set bar rejected a true improvement; with one noisy public sample, a strict bar trades some real gains for protection against false ones.
+- **Regression changes were close to neutral, as validation said.** v7 scored 0.30648 against v5's 0.30639, and the seasonal rescaling (`var_v5_scale-ratio.csv`) 0.30665.
+- **The largest unexplained loss is v3 → v4.** v4 (growth-rule features and two averaged classifiers) gained 0.0036 on public and raised held-out F1 from 0.508 to 0.513 on the validation folds, but lost 0.0040 on private. v2, with no biases at all, also beat v5 on private (0.30915). The private sub-scores would show whether this is the `Opportunity` labels, as the bias results suggest.
+- **What to do differently:** keep at least one final pick that uses no public-leaderboard tuning; treat a public-leaderboard gain smaller than about twice the noise as unconfirmed; prefer biases that predict the large classes more often when the test period differs from the validation folds.
 
 **Measured on the four validation folds:**
 - **v3:** tuning on three folds and scoring the fourth raised F1 from 0.498 to 0.508, and F1 rose on every fold.
@@ -256,6 +276,8 @@ The Growth: Fuel gain (+0.0106 F1) is about twice the noise, both directions agr
 
 After these, tuning stopped: each further setting fitted to the ~1,650 public customers adds more risk of fitting their noise than it can add in real gain.
 
+**Outcome:** the private leaderboard rejected all three public-leaderboard choices (see [Lessons from the private leaderboard](#lessons-from-the-private-leaderboard)). Stable 0, Growth: Fuel 0 and Inactivity −0.3 scored best on private.
+
 **Tried and rejected on the public leaderboard:**
 - **Regression rescaling.** `holiday_check.py` suggested Dec-Feb comes in lower than the model predicts (best scale 0.963 fuel, 0.896 non-fuel on the 2024-12-01 fold). Applying the seasonal ratio (0.978 / 0.972) made fuel RMSE worse (0.5887 -> 0.5892) and non-fuel slightly better (0.7258 -> 0.7256); the raw scales made both worse (0.5910, 0.7301). The full model is already well calibrated; the drift came from the weaker 4-snapshot fold models.
 - **All holiday-fold biases at once** (relative to the validation-tuned values: Stable +0.2, the small growth classes +0.4 to +0.8): F1 0.5298, down 0.007. **Lowering** those small growth biases by 0.3 also cost 0.004, so they're already near their best.
@@ -271,8 +293,8 @@ After these, tuning stopped: each further setting fitted to the ~1,650 public cu
 
 - **Monthly refresh.** When a new month of transactions arrives, add the newest fully observed cutoff to `TRAIN_CUTOFFS` and rerun `train.py`. Snapshots are cached, so only new cutoffs are built.
 - **Re-tune the biases.** Rerun `tune_biases.py` when the features, models or class mix change, then copy its output into `train.py`.
-- **Watch fuel prices.** Growth: Fuel is defined in rands, so a fuel-price change between two quarters moves customers across the Stable/Growth boundary without any change in behaviour. That is the hypothesis behind the test quarter's Growth: Fuel bias of +0.2, worth about 0.01 public F1; it couldn't be tested on the training data. In production, where fuel prices are known in advance, the price change over the outcome window should be a model feature rather than a manual bias.
-- **Holiday quarters.** The public leaderboard preferred a lower Inactivity bias for December-February (about +0.006 F1, close to the ±0.005 noise). Whether that's a holiday effect isn't established: the one holiday quarter in the training data left the tuned Inactivity bias unchanged, and its lower Inactivity share is confounded with population ageing. With several years of data, the season (outcome window contains December) could be learned directly.
+- **Watch fuel prices.** Growth: Fuel is defined in rands, so a fuel-price change between two quarters moves customers across the Stable/Growth boundary without any change in behaviour. That was the hypothesis behind the test quarter's Growth: Fuel bias of +0.2, worth about 0.01 public F1; on the private leaderboard the bias cost 0.0008, so the hypothesis got no support here. In production, where fuel prices are known in advance, the price change over the outcome window should be a model feature rather than a manual bias.
+- **Holiday quarters.** The public leaderboard preferred a lower Inactivity bias for December-February (about +0.006 F1, close to the ±0.005 noise), but the private leaderboard preferred the validation-tuned −0.3, so there's no evidence of a holiday effect on Inactivity: the one holiday quarter in the training data left the tuned Inactivity bias unchanged, and its lower Inactivity share is confounded with population ageing. With several years of data, the season (outcome window contains December) could be learned directly.
 - **Watch the class mix.** Among eligible customers, the Inactivity share rose from 7% to 27% over the training period as the population aged. A shift that large changes the best biases, so compare the predicted class mix with each new labelled quarter.
 
 ## Files
